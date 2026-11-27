@@ -424,3 +424,286 @@ pub struct VisPlayer {
     pub flags: u32, // 1 = seen by muzzle flash only, 2 = seen via flare, 4 = firing
 }
 
+#[derive(Clone, Copy, Pod, Zeroable, Default)]
+#[repr(C)]
+pub struct VisBullet {
+    pub x: i32,
+    pub y: i32,
+    pub vx: i32,
+    pub vy: i32,
+}
+
+#[derive(Clone, Copy, Pod, Zeroable, Default)]
+#[repr(C)]
+pub struct VisLoot {
+    pub id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub kind: u32,
+}
+
+#[derive(Clone, Copy, Pod, Zeroable, Default)]
+#[repr(C)]
+pub struct Ping {
+    pub tick: u32,
+    pub angle: u32,
+    pub kind: u32, // 1 step, 2 shot, 3 loot, 4 reload
+    pub dist: u32, // tiles, rounded
+}
+
+pub const VIEW_MAGIC: u32 = 0xB1AC_0002;
+
+/// What one player is allowed to know this tick. Private to that player.
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+pub struct View {
+    pub magic: u32,
+    pub room_lo: u32,
+    pub room_hi: u32,
+    pub tick: u32,
+    pub status: u32,
+    pub seat: u32,
+    pub me: PlayerState,
+    pub kills: u32,
+    pub place: u32,
+    pub n_players: u32,
+    pub players: [VisPlayer; VIS_P],
+    pub n_bullets: u32,
+    pub bullets: [VisBullet; VIS_B],
+    pub n_loot: u32,
+    pub loot: [VisLoot; VIS_L],
+    pub ping_head: u32,
+    pub pings: [Ping; PINGS],
+    pub _pad: u32,
+}
+
+pub const REC_MAGIC: u32 = 0xB1AC_0003;
+
+/// Full-match flight recorder. Private during play, flipped public at the end
+/// so anyone can replay the match with the lights on.
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+pub struct RecHeader {
+    pub magic: u32,
+    pub room_lo: u32,
+    pub room_hi: u32,
+    pub frames: u32, // frames stored in this chunk
+    pub match_no: u32,
+    pub every: u32, // ticks per frame
+    pub chunk: u32,
+    pub _pad: u32,
+}
+
+pub const WORLD_LEN: usize = core::mem::size_of::<World>();
+pub const VIEW_LEN: usize = core::mem::size_of::<View>();
+pub const REC_LEN: usize = REC_CHUNK_LEN;
+
+#[cfg(test)]
+mod staked_start_tests {
+    use super::*;
+
+    fn table() -> Room {
+        let mut r: Room = Zeroable::zeroed();
+        r.stake = 10_000_000;
+        r.status = ST_LOBBY;
+        r
+    }
+    fn sit(r: &mut Room, i: usize, now: i64) {
+        r.players[i] = Pubkey::new_unique();
+        r.n_players += 1;
+        r.arm_staked_start(now, true);
+    }
+
+    #[test]
+    fn one_staker_never_starts() {
+        let mut r = table();
+        sit(&mut r, 0, 1_000);
+        assert_eq!(r.start_slot, 0);
+        assert!(!r.staked_start_ok(1_000_000));
+    }
+
+    #[test]
+    fn two_stakers_start_after_the_countdown_only() {
+        let mut r = table();
+        sit(&mut r, 0, 1_000);
+        sit(&mut r, 1, 1_010);
+        assert!(!r.staked_start_ok(1_010));
+        assert!(!r.staked_start_ok(1_010 + STAKED_START_WAIT_SECS - 1));
+        assert!(r.staked_start_ok(1_010 + STAKED_START_WAIT_SECS));
+    }
+
+    fn stand(r: &mut Room, i: usize, now: i64) {
+        r.players[i] = Pubkey::default();
+        r.n_players -= 1;
+        r.arm_staked_start(now, false);
+    }
+    fn rejoin(r: &mut Room, i: usize, now: i64) {
+        r.players[i] = Pubkey::new_unique();
+        r.n_players += 1;
+        r.arm_staked_start(now, true);
+    }
+
+    #[test]
+    fn leaving_and_sitting_back_down_doesnt_restart_the_countdown() {
+        let mut r = table();
+        sit(&mut r, 0, 1_000);
+        sit(&mut r, 1, 1_000);
+        sit(&mut r, 2, 1_000);
+        let due = r.start_slot;
+        stand(&mut r, 2, 1_050);
+        rejoin(&mut r, 2, 1_055);
+        assert_eq!(r.start_slot, due);
+        assert!(r.staked_start_ok(1_000 + STAKED_START_WAIT_SECS));
+    }
+
+    #[test]
+    fn a_staker_leaving_and_coming_back_cant_stall_three_or_more() {
+        let mut r = table();
+        sit(&mut r, 0, 1_000);
+        sit(&mut r, 1, 1_000);
+        sit(&mut r, 2, 1_000);
+        // one of them leaves and comes back every 50 s
+        let mut t = 1_000;
+        for _ in 0..10 {
+            t += 50;
+            stand(&mut r, 1, t);
+            rejoin(&mut r, 1, t + 1);
+        }
+        assert!(r.staked_start_ok(1_000 + STAKED_MAX_WAIT_SECS));
+    }
+
+    #[test]
+    fn new_stakers_never_push_past_three_minutes() {
+        let mut r = table();
+        sit(&mut r, 0, 1_000);
+        sit(&mut r, 1, 1_000); // first countdown: 1_000
+        for i in 2..7 {
+            sit(&mut r, i, 1_000 + 40 * i as i64);
+        }
+        assert!(r.start_slot as i64 <= 1_000 + STAKED_MAX_WAIT_SECS);
+        assert!(r.staked_start_ok(1_000 + STAKED_MAX_WAIT_SECS));
+    }
+
+    #[test]
+    fn an_emptied_lobby_starts_fresh() {
+        let mut r = table();
+        sit(&mut r, 0, 1_000);
+        sit(&mut r, 1, 1_000);
+        stand(&mut r, 0, 1_500);
+        stand(&mut r, 1, 1_500);
+        assert_eq!((r.start_slot, r.last_tick_slot), (0, 0));
+        sit(&mut r, 0, 2_000);
+        sit(&mut r, 1, 2_000);
+        assert!(!r.staked_start_ok(2_000 + STAKED_START_WAIT_SECS - 1));
+        assert!(r.staked_start_ok(2_000 + STAKED_START_WAIT_SECS));
+    }
+
+    #[test]
+    fn every_new_staker_restarts_the_countdown() {
+        let mut r = table();
+        sit(&mut r, 0, 1_000);
+        sit(&mut r, 1, 1_000);
+        sit(&mut r, 2, 1_050); // 10 s before the first countdown would have ended
+        assert!(!r.staked_start_ok(1_000 + STAKED_START_WAIT_SECS));
+        assert!(r.staked_start_ok(1_050 + STAKED_START_WAIT_SECS));
+    }
+
+    #[test]
+    fn a_full_table_starts_at_once() {
+        let mut r = table();
+        r.cfg = 3; // three seats
+        sit(&mut r, 0, 1_000);
+        sit(&mut r, 1, 1_000);
+        assert!(!r.staked_start_ok(1_001));
+        sit(&mut r, 2, 1_001);
+        assert!(r.staked_start_ok(1_001));
+    }
+
+    #[test]
+    fn dropping_below_two_stops_the_countdown() {
+        let mut r = table();
+        sit(&mut r, 0, 1_000);
+        sit(&mut r, 1, 1_000);
+        r.clear_seat(1);
+        r.arm_staked_start(1_020, false);
+        assert_eq!(r.start_slot, 0);
+        assert!(!r.staked_start_ok(1_000_000));
+        // a leaver with two still seated keeps the running countdown (it only restarts on a join)
+        sit(&mut r, 1, 2_000);
+        sit(&mut r, 2, 2_000);
+        r.clear_seat(2);
+        r.arm_staked_start(2_030, false);
+        assert_eq!(r.start_slot as i64, 2_000 + STAKED_START_WAIT_SECS);
+    }
+
+    #[test]
+    fn free_rooms_are_untouched() {
+        let mut r = table();
+        r.stake = 0;
+        r.start_slot = 777;
+        sit(&mut r, 0, 1_000);
+        sit(&mut r, 1, 1_000);
+        assert_eq!(r.start_slot, 777);
+    }
+}
+
+#[cfg(test)]
+mod lobby_limit_tests {
+    use super::*;
+
+    fn lobby(private: bool, opened: i64) -> Room {
+        let opened = if opened == 0 { 0 } else { opened + 1_700_000_000 };
+        let mut r: Room = Zeroable::zeroed();
+        r.status = ST_LOBBY;
+        r.cfg = 4 | if private { 1 << 8 } else { 0 };
+        r.stake_deadline = opened;
+        r
+    }
+
+    #[test]
+    fn leaving_and_claiming_again_keeps_the_clock() {
+        let t0 = 1_700_000_000;
+        // claimed again 4 minutes into a public lobby: the clock carries on
+        assert_eq!(Room::lobby_clock_on_claim(t0, t0 + 240, false), t0);
+        // ...so the limit still lands at t0 + 5 min
+        let mut r = lobby(false, 0);
+        r.stake_deadline = Room::lobby_clock_on_claim(t0, t0 + 240, false);
+        assert!(r.lobby_overdue(t0 + PUBLIC_LOBBY_MAX_SECS));
+        // a room that has been quiet past its limit starts fresh
+        assert_eq!(Room::lobby_clock_on_claim(t0, t0 + PUBLIC_LOBBY_MAX_SECS, false), t0 + PUBLIC_LOBBY_MAX_SECS);
+        // private lobbies carry their clock for 10 minutes
+        assert_eq!(Room::lobby_clock_on_claim(t0, t0 + 540, true), t0);
+        assert_eq!(Room::lobby_clock_on_claim(t0, t0 + 600, true), t0 + 600);
+        // no clock yet, or a stray value (an old daily night's day number, a time in the future)
+        assert_eq!(Room::lobby_clock_on_claim(0, t0, false), t0);
+        assert_eq!(Room::lobby_clock_on_claim(20_400, t0, false), t0);
+        assert_eq!(Room::lobby_clock_on_claim(t0 + 99, t0, false), t0);
+    }
+
+    #[test]
+    fn public_lobby_is_overdue_after_five_minutes() {
+        let r = lobby(false, 1_000);
+        assert!(!r.lobby_overdue(1_700_001_000 + PUBLIC_LOBBY_MAX_SECS - 1));
+        assert!(r.lobby_overdue(1_700_001_000 + PUBLIC_LOBBY_MAX_SECS));
+    }
+
+    #[test]
+    fn private_lobby_gets_ten_minutes() {
+        let r = lobby(true, 1_000);
+        assert!(!r.lobby_overdue(1_700_001_000 + PUBLIC_LOBBY_MAX_SECS));
+        assert!(!r.lobby_overdue(1_700_001_000 + PRIVATE_LOBBY_MAX_SECS - 1));
+        assert!(r.lobby_overdue(1_700_001_000 + PRIVATE_LOBBY_MAX_SECS));
+    }
+
+    #[test]
+    fn staked_unknown_or_running_rooms_are_never_overdue() {
+        let mut r = lobby(false, 1_000);
+        r.stake = 10_000_000;
+        assert!(!r.lobby_overdue(1_800_000_000));
+        let r = lobby(false, 0);
+        assert!(!r.lobby_overdue(1_800_000_000));
+        let mut r = lobby(false, 1_000);
+        r.status = ST_LIVE;
+        assert!(!r.lobby_overdue(1_800_000_000));
+    }
+}
