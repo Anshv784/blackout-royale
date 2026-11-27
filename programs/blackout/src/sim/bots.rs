@@ -105,3 +105,49 @@ pub fn bot_think(w: &mut World, room: &Room, seat: usize, tick: u32, may_pick: &
             let total = SPAWNS.len() + LOOT_SPOTS.len();
             let mut best: Option<(i32, i32)> = None;
             for _ in 0..6 {
+                let k = (rng_next(w) as usize) % total;
+                let (tx, ty) = if k < SPAWNS.len() { m.spawns[k] } else { m.loot[k - SPAWNS.len()] };
+                let (cx, cy) = (tile_center(tx), tile_center(ty));
+                if dist2(cx, cy, next.0, next.1) > (next.2 as i64).pow(2) {
+                    continue;
+                }
+                if line_of_sight(m, p.x, p.y, cx, cy) {
+                    best = Some((cx, cy));
+                    break;
+                }
+                if best.is_none() {
+                    best = Some((cx, cy));
+                }
+            }
+            let (cx, cy) = best.unwrap_or((next.0, next.1));
+            b.wx = cx;
+            b.wy = cy;
+            b.has_wp = 1;
+            b.stuck = 0;
+        }
+        let ang = atan2(b.wy - p.y, b.wx - p.x);
+        dx = cos(ang) * 110 / 1024;
+        dy = sin(ang) * 110 / 1024;
+        if b.has_wp == 0 || holding {
+            // waiting for its turn to pick a first waypoint, or camping: stand still
+            dx = 0;
+            dy = 0;
+        }
+        match style {
+            STYLE_CAMPER if holding => buttons |= BTN_CROUCH,
+            STYLE_STALKER if heard => buttons |= BTN_CROUCH, // creep up on it, silently
+            STYLE_RUSHER if !outside => buttons |= BTN_SPRINT,
+            _ => {}
+        }
+        b.sweep += if (tick / 30) % 2 == 0 { 500 } else { -500 };
+        b.sweep = b.sweep.clamp(-9000, 9000);
+        let look = if heard { b.ping_angle } else { ang };
+        aim = (look as i32 + b.sweep) as u32 & 0xffff;
+    }
+    let pl = &mut w.players[seat];
+    pl.in_dx = dx.clamp(-127, 127);
+    pl.in_dy = dy.clamp(-127, 127);
+    pl.aim = aim;
+    pl.buttons = buttons;
+    w.bots[seat] = b;
+}
