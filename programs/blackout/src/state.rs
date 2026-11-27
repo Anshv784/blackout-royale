@@ -1,0 +1,426 @@
+use anchor_lang::prelude::*;
+use bytemuck::{Pod, Zeroable};
+
+use crate::config::{PRIVATE_LOBBY_MAX_SECS, PUBLIC_LOBBY_MAX_SECS, STAKED_MAX_WAIT_SECS, STAKED_START_WAIT_SECS};
+
+pub const MAXP: usize = 8;
+pub const MAXB: usize = 32;
+pub const MAXL: usize = 12;
+pub const VIS_P: usize = 7;
+pub const VIS_B: usize = 16;
+pub const VIS_L: usize = 12;
+pub const PINGS: usize = 12;
+pub const FEED: usize = 16;
+pub const REC_CHUNKS: usize = 5;
+pub const REC_CHUNK_LEN: usize = 10_240;
+pub const REC_PER_CHUNK: usize = (REC_CHUNK_LEN - 32) / (MAXP * 4); // 319 frames
+pub const REC_FRAMES: usize = REC_PER_CHUNK * REC_CHUNKS;
+
+pub const ROOM_SEED: &[u8] = b"room";
+pub const WORLD_SEED: &[u8] = b"world";
+pub const VIEW_SEED: &[u8] = b"view";
+pub const REC_SEED: &[u8] = b"rec";
+pub const BANK_SEED: &[u8] = b"bank";
+pub const TICKET_SEED: &[u8] = b"ticket";
+pub const BOARD_SEED: &[u8] = b"board3"; // staked nights only
+/// the table fund: a plain system-owned PDA (no data) that only this program can spend from
+pub const FUND_SEED: &[u8] = b"table_fund";
+/// the staked leaderboard holds this many wallets; when full, a newcomer gets on by winning a night
+/// (pushing off the entry with the fewest wins, then kills). Entries are the last field, so an older,
+/// bigger board account still reads correctly (count is clamped).
+pub const BOARD_SLOTS: usize = 60;
+pub const BOT_EASY: u32 = 1;
+pub const BOT_HARD: u32 = 2;
+
+// Room status
+pub const ST_LOBBY: u32 = 0;
+pub const ST_STARTING: u32 = 1; // waiting for VRF seed
+pub const ST_COUNTDOWN: u32 = 2;
+pub const ST_LIVE: u32 = 3;
+pub const ST_ENDED: u32 = 4;
+pub const ST_REVEALED: u32 = 5;
+
+pub const NO_SEAT: u32 = 255;
+/// ~45 s of ER slots without a heartbeat = abandoned seat (4,500 on devnet, 900 on mainnet)
+pub const STALE_SLOTS: u32 = (45_000 / crate::config::SLOT_MS) as u32;
+
+/// Public lobby + scoreboard. Readable by anyone holding a TEE auth token.
+/// Holds nothing that would leak a hidden position.
+#[account(zero_copy)]
+#[repr(C)]
+pub struct Room {
+    pub room_id: u64,
+    pub stake: u64,          // lamports per seat (0 = free)
+    pub pot: u64,            // lamports in the pot for the current match
+    /// ER slot when the match went live. In a staked lobby (where it is otherwise unused) it holds
+    /// the unix time after which the table may start: 0 until two stakers are seated, pushed back
+    /// by every new staker. See `arm_staked_start` / `staked_start_ok`.
+    pub start_slot: u64,
+    pub last_tick_slot: u64, // ER slot of the last simulation step
+    pub task_id: u64,        // crank task driving this match
+    pub host: Pubkey,
+    pub players: [Pubkey; MAXP], // in-game identity (session key), default = empty
+    pub payout: [Pubkey; MAXP],  // wallet credited on the leaderboard / paid the pot
+    pub names: [[u8; 16]; MAXP],
+    pub status: u32,
+    pub match_no: u32,
+    pub tick: u32,
+    pub end_tick: u32,
+    pub n_players: u32,
+    pub n_bots: u32,
+    pub is_bot: [u32; MAXP],
+    pub alive: [u32; MAXP],
+    pub kills: [u32; MAXP],
+    pub place: [u32; MAXP], // 1 = winner
+    pub winner: u32,
+    pub alive_count: u32,
+    pub feed_head: u32,
+    pub feed: [KillEvent; FEED],
+    // zone (public by design — everybody sees the circle)
+    pub zone_x: i32,
+    pub zone_y: i32,
+    pub zone_r: i32,
+    pub next_x: i32,
+    pub next_y: i32,
+    pub next_r: i32,
+    pub zone_phase: u32,
+    pub private_code: u32, // 0 = public room
+    pub seed_revealed: u32,
+    /// room config set by its creator: bits 0-7 = seats (2..8, 0 = 8), bit 8 = unlisted, bits 9-10 = bot level, bits 13-15 = night modifier, bit 16 = duos
+    pub cfg: u32,
+    pub ready_mask: u32,
+    pub last_seen: [u32; MAXP], // ER slot (truncated) of each seat's last lobby heartbeat
+    /// staked rooms: earliest ticket expiry among those seated. Free rooms in the lobby: unix time
+    /// the lobby opened (0 = unknown), see `lobby_overdue`.
+    pub stake_deadline: i64,
+}
+
+impl Room {
+    pub fn seat_of(&self, key: &Pubkey) -> Option<usize> {
+        if *key == Pubkey::default() {
+            return None;
+        }
+        (0..MAXP).find(|&i| self.players[i] == *key && self.is_bot[i] == 0)
+    }
+
+    /// Humans in seats (a staked table never seats bots).
+    pub fn humans(&self) -> usize {
+        (0..MAXP).filter(|&i| self.players[i] != Pubkey::default() && self.is_bot[i] == 0).count()
+    }
+
+    /// A staked lobby has no host: once two stakers are seated a countdown runs. Only a seat count
+    /// the lobby hasn't reached before (`joined`) starts it again, so leaving and sitting back down
+    /// doesn't, and it never runs past STAKED_MAX_WAIT_SECS from the first countdown. Fewer than two
+    /// seated: no countdown, and the cap starts over (so whoever sits down next still gets the full
+    /// wait). With three or more seated, nobody can stall it by leaving and coming back.
+    ///
+    /// In a staked lobby `last_tick_slot` (unused until the night begins, which clears it) holds the
+    /// first countdown's unix time (low 32 bits) and the most stakers seated so far (bits 32-39).
+    pub fn arm_staked_start(&mut self, now: i64, joined: bool) {
+        if self.stake == 0 || self.status != ST_LOBBY {
+            return;
+        }
+        let n = self.humans();
+        if n == 0 {
+            self.start_slot = 0;
+            self.last_tick_slot = 0;
+            return;
+        }
+        let mut first = (self.last_tick_slot & 0xffff_ffff) as i64;
+        let high = ((self.last_tick_slot >> 32) & 0xff) as usize;
+        if n < 2 {
+            self.start_slot = 0;
+            self.last_tick_slot = (n as u64) << 32;
+            return;
+        } else {
+            if first == 0 {
+                first = now;
+            }
+            if (joined && n > high) || self.start_slot == 0 {
+                let at = now.saturating_add(STAKED_START_WAIT_SECS).min(first.saturating_add(STAKED_MAX_WAIT_SECS));
+                self.start_slot = at.max(0) as u64;
+            }
+        }
+        self.last_tick_slot = (first.max(0) as u64 & 0xffff_ffff) | ((high.max(n) as u64 & 0xff) << 32);
+    }
+
+    /// May this staked table start now? A full table at once; otherwise two or more stakers and
+    /// the countdown has run out.
+    pub fn staked_start_ok(&self, now: i64) -> bool {
+        let n = self.humans();
+        n >= 2 && (n >= self.max_players() || (self.start_slot != 0 && now >= self.start_slot as i64))
+    }
+
+    /// The lobby clock for a room being claimed at `now`. A lobby that opened less than its limit
+    /// ago keeps its clock, so leaving and claiming the room again can't buy more time; otherwise
+    /// the clock starts now.
+    pub fn lobby_clock_on_claim(prev: i64, now: i64, private: bool) -> i64 {
+        let limit = if private { PRIVATE_LOBBY_MAX_SECS } else { PUBLIC_LOBBY_MAX_SECS };
+        if prev >= 1_000_000_000 && prev <= now && now - prev < limit {
+            prev
+        } else {
+            now
+        }
+    }
+
+    /// A free lobby that has waited past its limit: public ones may then be started by anyone,
+    /// private ones cleared by anyone.
+    pub fn lobby_overdue(&self, now: i64) -> bool {
+        // below 1e9 it is not a time (an old daily night left its day number here)
+        if self.stake != 0 || self.status != ST_LOBBY || self.stake_deadline < 1_000_000_000 {
+            return false;
+        }
+        let limit = if self.cfg & (1 << 8) != 0 { PRIVATE_LOBBY_MAX_SECS } else { PUBLIC_LOBBY_MAX_SECS };
+        now >= self.stake_deadline.saturating_add(limit)
+    }
+
+    pub fn max_players(&self) -> usize {
+        let m = (self.cfg & 0xff) as usize;
+        if m == 0 { MAXP } else { m.clamp(2, MAXP) }
+    }
+
+    pub fn live_humans(&self, slot: u64) -> usize {
+        (0..MAXP).filter(|&i| self.is_bot[i] == 0 && self.players[i] != Pubkey::default() && !self.is_stale(i, slot)).count()
+    }
+
+    /// A human seat whose browser stopped sending lobby heartbeats.
+    pub fn is_stale(&self, i: usize, slot: u64) -> bool {
+        self.is_bot[i] == 0
+            && self.players[i] != Pubkey::default()
+            && (slot as u32).wrapping_sub(self.last_seen[i]) > STALE_SLOTS
+    }
+
+    pub fn clear_seat(&mut self, i: usize) {
+        self.players[i] = Pubkey::default();
+        self.payout[i] = Pubkey::default();
+        self.names[i] = [0; 16];
+        self.last_seen[i] = 0;
+        self.n_players = self.n_players.saturating_sub(1);
+    }
+
+    /// Unseat every human and drop the host. Bots are handled separately by `reset`.
+    pub fn clear_humans(&mut self) {
+        for i in 0..MAXP {
+            if self.players[i] != Pubkey::default() && self.is_bot[i] == 0 {
+                self.clear_seat(i);
+            }
+        }
+        self.host = Pubkey::default();
+        self.sync_pot();
+    }
+
+    /// The pot on show: one stake per seated human, recounted rather than added up,
+    /// so sitting down and standing up repeatedly can't inflate it.
+    pub fn sync_pot(&mut self) {
+        let seated = (0..MAXP).filter(|&i| self.players[i] != Pubkey::default() && self.is_bot[i] == 0).count();
+        self.pot = self.stake.saturating_mul(seated as u64);
+        // (a free room keeps its lobby clock when it empties: see `lobby_clock_on_claim`)
+        if seated == 0 && self.stake > 0 {
+            self.stake_deadline = 0;
+        }
+    }
+
+    /// Every night is 5:00.
+    pub fn match_ticks(&self) -> u32 {
+        6000
+    }
+
+    /// Recorder stride: as often as the fixed buffer allows for a full night.
+    pub fn rec_every(&self) -> u32 {
+        ((self.match_ticks() + 40) / REC_FRAMES as u32 + 1).max(2)
+    }
+
+    /// cfg bits 9-10: 0 = medium (default), 1 = easy, 2 = hard
+    pub fn bot_level(&self) -> u32 {
+        (self.cfg >> 9) & 3
+    }
+
+    pub fn host_present(&self, slot: u64) -> bool {
+        self.seat_of(&self.host).map(|i| !self.is_stale(i, slot)).unwrap_or(false)
+    }
+}
+
+#[zero_copy]
+#[repr(C)]
+pub struct KillEvent {
+    pub tick: u32,
+    pub killer: u32, // NO_SEAT = the zone
+    pub victim: u32,
+    pub weapon: u32,
+}
+
+/// Global leaderboard on the base layer: staked nights only, updated by a Magic Action after each one.
+#[account(zero_copy)]
+#[repr(C)]
+pub struct Board {
+    pub matches: u64,
+    pub count: u32,
+    pub _pad: u32,
+    pub entries: [BoardEntry; BOARD_SLOTS],
+}
+
+#[zero_copy]
+#[repr(C)]
+pub struct BoardEntry {
+    pub key: Pubkey,
+    pub name: [u8; 16],
+    pub wins: u32,
+    pub kills: u32,
+    pub games: u32,
+    pub best_place: u32,
+    /// lamports won from staked pots
+    pub earned: u64,
+}
+
+/// Base-layer escrow for staked rooms. Program-owned so it can pay out directly.
+#[account]
+pub struct Bank {
+    pub room_id: u64,
+    pub paid_match: u32,
+    pub bump: u8,
+    /// Stakes held for tickets not yet used or refunded. Counted, not read from the balance,
+    /// because anyone can send SOL to any account.
+    pub outstanding: u64,
+    /// Ticket accounts that still exist. A room can only close once all are gone, or the
+    /// used ones could never hand their rent back (closing a ticket needs its bank).
+    pub tickets: u32,
+}
+
+/// Base-layer proof that a seat paid the stake for a given match.
+#[account]
+pub struct Ticket {
+    pub room_id: u64,
+    pub match_no: u32,
+    pub player: Pubkey,
+    pub payout: Pubkey,
+    pub amount: u64,
+    /// After this the stake can be refunded even if the room never settled.
+    pub expires_at: i64,
+    /// Set by settle: this stake went into a pot. Must stay the last field (see `use_ticket`).
+    pub consumed: bool,
+}
+
+pub const BANK_LEN: usize = 8 + 8 + 4 + 1 + 8 + 4;
+pub const TICKET_LEN: usize = 8 + 8 + 4 + 32 + 32 + 8 + 8 + 1;
+
+// ---------------------------------------------------------------------------
+// Ephemeral accounts (live only inside the Private ER). Raw bytemuck layouts,
+// all 4-byte fields so the TS client can decode them with a DataView.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Pod, Zeroable, Default)]
+#[repr(C)]
+pub struct PlayerState {
+    pub x: i32,
+    pub y: i32,
+    pub aim: u32, // 0..65535
+    pub in_dx: i32,
+    pub in_dy: i32,
+    pub buttons: u32,
+    pub in_seq: u32,
+    pub alive: u32,
+    pub hp: u32,
+    pub armor: u32,
+    pub weapon: u32,
+    pub mag: u32,
+    pub reload: u32,
+    pub cooldown: u32,
+    pub flare: u32,
+    pub last_shot: u32, // tick + 1 of last shot (0 = never)
+    pub hit_angle: u32,
+    pub hit_tick: u32,
+    pub moved: u32,
+    pub last_input_tick: u32,
+}
+
+#[derive(Clone, Copy, Pod, Zeroable, Default)]
+#[repr(C)]
+pub struct Bullet {
+    pub x: i32,
+    pub y: i32,
+    pub vx: i32,
+    pub vy: i32,
+    pub owner: u32,
+    pub ttl: u32,
+    pub dmg: u32,
+    pub weapon: u32,
+}
+
+#[derive(Clone, Copy, Pod, Zeroable, Default)]
+#[repr(C)]
+pub struct Loot {
+    pub x: i32,
+    pub y: i32,
+    pub kind: u32,
+    pub active: u32,
+}
+
+#[derive(Clone, Copy, Pod, Zeroable, Default)]
+#[repr(C)]
+pub struct BotBrain {
+    pub wx: i32,
+    pub wy: i32,
+    pub has_wp: u32,
+    pub stuck: u32,
+    pub react_at: u32,
+    pub target: u32,
+    pub strafe: i32,
+    pub ping_angle: u32,
+    pub ping_tick: u32,
+    pub last_x: i32,
+    pub last_y: i32,
+    pub sweep: i32,
+}
+
+#[derive(Clone, Copy, Pod, Zeroable, Default)]
+#[repr(C)]
+pub struct ZonePhase {
+    pub start: u32, // tick the shrink starts
+    pub end: u32,   // tick the shrink ends
+    pub reveal: u32,
+    pub dmg: u32, // hp lost every 10 ticks outside, from this phase on
+    pub x: i32,
+    pub y: i32,
+    pub r: i32,
+    pub _pad: u32,
+}
+
+pub const WORLD_MAGIC: u32 = 0xB1AC_0001;
+
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+pub struct World {
+    pub magic: u32,
+    pub room_lo: u32,
+    pub room_hi: u32,
+    pub tick: u32,
+    pub seeded: u32,
+    pub rng_lo: u32,
+    pub rng_hi: u32,
+    pub n_bullets_spawned: u32,
+    pub seed: [u8; 32],
+    pub players: [PlayerState; MAXP],
+    pub bullets: [Bullet; MAXB],
+    pub loot: [Loot; MAXL],
+    pub bots: [BotBrain; MAXP],
+    pub zone: [ZonePhase; 4],
+    pub start_x: i32,
+    pub start_y: i32,
+    pub start_r: i32,
+    /// One Light nights: seat + 1 of whoever carries the only flashlight (0 = nobody)
+    pub light: u32,
+    pub _pad: [u32; 2],
+}
+
+#[derive(Clone, Copy, Pod, Zeroable, Default)]
+#[repr(C)]
+pub struct VisPlayer {
+    pub seat: u32,
+    pub x: i32,
+    pub y: i32,
+    pub aim: u32,
+    pub hp: u32,
+    pub weapon: u32,
+    pub flags: u32, // 1 = seen by muzzle flash only, 2 = seen via flare, 4 = firing
+}
+
