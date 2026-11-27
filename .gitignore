@@ -1,0 +1,17 @@
+target/
+node_modules/
+.anchor/
+dist/
+.env*
+*.log
+scripts/*keypair*.json
+*-keypair.json
+scripts/spike_lib.rs.bak
+demo/
+scripts/.tmp/
+
+# wrangler files
+.wrangler
+.dev.vars*
+!.dev.vars.example
+!.env.example
