@@ -337,3 +337,229 @@ pub fn step_pickups(room: &Room, w: &mut World, loot_events: &mut [(i32, i32); 4
                 *n_loot_events += 1;
             }
             break;
+        }
+    }
+}
+
+pub fn step_supply_drops(room: &Room, w: &mut World, t: u32) {
+    let m = map_of(room);
+    // 4b. supply drops: a crate lands somewhere inside the next circle
+    for &dt in drop_ticks(room).iter() {
+        if t == dt {
+            let (nx, ny, nr) = (room.next_x, room.next_y, room.next_r.max(3 * UNIT));
+            let total = SPAWNS.len() + LOOT_SPOTS.len();
+            let mut cands = [0usize; 40];
+            let mut nc = 0usize;
+            let mut nearest = (i64::MAX, 0usize);
+            for k in 0..total {
+                let (tx, ty) = if k < SPAWNS.len() { m.spawns[k] } else { m.loot[k - SPAWNS.len()] };
+                let d = dist2(tile_center(tx), tile_center(ty), nx, ny);
+                if d < nearest.0 {
+                    nearest = (d, k);
+                }
+                if d <= ((nr as i64) * 4 / 5).pow(2) && nc < cands.len() {
+                    cands[nc] = k;
+                    nc += 1;
+                }
+            }
+            let k = if nc > 0 { cands[(rng_next(w) as usize) % nc] } else { nearest.1 };
+            let (tx, ty) = if k < SPAWNS.len() { m.spawns[k] } else { m.loot[k - SPAWNS.len()] };
+            let slot = w.loot.iter().position(|l| l.active == 0).unwrap_or((t as usize) % MAXL);
+            w.loot[slot] = Loot { x: tile_center(tx), y: tile_center(ty), kind: LOOT_DROP, active: 1 };
+        }
+    }
+}
+
+pub fn step_zone(room: &mut Room, w: &mut World, killer: &mut [u32; MAXP], t: u32, tick: u32) {
+    // 5. zone
+    for (i, ph) in w.zone.iter().enumerate() {
+        if t == ph.reveal {
+            room.next_x = ph.x;
+            room.next_y = ph.y;
+            room.next_r = ph.r;
+            room.zone_phase = i as u32 + 1;
+        }
+    }
+    let (zx, zy, zr, zdmg) = zone_now(w, t);
+    room.zone_x = zx;
+    room.zone_y = zy;
+    room.zone_r = zr;
+    if t % 10 == 0 {
+        for s in 0..MAXP {
+            let p = w.players[s];
+            if p.alive != 0 && dist2(p.x, p.y, zx, zy) > (zr as i64).pow(2) {
+                let a = atan2(zy - p.y, zx - p.x);
+                damage(w, killer, s, zdmg, NO_SEAT, a, tick);
+            }
+        }
+    }
+}
+
+pub fn step_revives(room: &Room, w: &mut World, killer: &[u32; MAXP]) {
+    // 5b. revives (duos): a teammate standing over you for 3 s brings you back
+    if duos(room) {
+        for s in 0..MAXP {
+            if w.players[s].alive != DOWNED || killer[s] != u32::MAX {
+                continue;
+            }
+            let mate = s ^ 1;
+            let m = w.players[mate];
+            if m.alive == 1 && m.buttons & 1 == 0 && dist2(m.x, m.y, w.players[s].x, w.players[s].y) <= (REVIVE_R as i64).pow(2) {
+                w.players[s].hp += 1;
+                if w.players[s].hp >= REVIVE_TICKS {
+                    let p = &mut w.players[s];
+                    p.alive = 1;
+                    p.hp = 30;
+                    p.armor = 0;
+                    p.last_shot = 0;
+                }
+            } else {
+                w.players[s].hp = 0;
+            }
+        }
+    }
+}
+
+pub fn step_deaths(room: &mut Room, w: &mut World, killer: &[u32; MAXP], tick: u32) {
+    let m = map_of(room);
+    // 6. deaths
+    for s in 0..MAXP {
+        if killer[s] == u32::MAX {
+            continue;
+        }
+        let p = w.players[s];
+        if p.alive == 0 {
+            continue;
+        }
+        // duos: with your partner still standing you go down instead of out
+        if p.alive == 1 && duos(room) && w.players[s ^ 1].alive == 1 {
+            let q = &mut w.players[s];
+            q.alive = DOWNED;
+            q.hp = 0;
+            q.armor = BLEED_TICKS;
+            q.reload = 0;
+            q.last_shot = if killer[s] < MAXP as u32 { killer[s] + 1 } else { 0 };
+            continue;
+        }
+        let k = killer[s];
+        w.players[s].alive = 0;
+        if w.light == s as u32 + 1 {
+            // the One Light passes to the killer, or to the next one standing
+            let next = if k < MAXP as u32 && w.players[k as usize].alive == 1 { Some(k as usize) } else { (1..MAXP).map(|i| (s + i) % MAXP).find(|&i| w.players[i].alive == 1) };
+            w.light = next.map_or(0, |i| i as u32 + 1);
+        }
+        room.alive[s] = 0;
+        room.place[s] = room.alive_count;
+        room.alive_count = room.alive_count.saturating_sub(1);
+        let weapon = if k == NO_SEAT {
+            W_ZONE
+        } else {
+            room.kills[k as usize] += 1;
+            // a kill patches you up: aggression pays
+            let kp = &mut w.players[k as usize];
+            kp.hp = (kp.hp + KILL_HEAL).min(100);
+            kp.weapon
+        };
+        let fi = (room.feed_head as usize) % FEED;
+        room.feed[fi] = KillEvent { tick, killer: k, victim: s as u32, weapon };
+        room.feed_head = room.feed_head.wrapping_add(1);
+        // the dead drop what they carried, spread round the crate so each piece can be picked up:
+        // the gun in hand, the second gun, armor and grenades (bots carry only a gun and armor)
+        let human = room.is_bot[s] == 0;
+        let (sec, gadget, n_gadget) = if human {
+            let (sec, _) = inv_sec(&w.bots[s]);
+            let (g, n) = inv_gadget(&w.bots[s]);
+            (sec, g, n)
+        } else {
+            (0, 0, 0)
+        };
+        let mut drops = [0u32; 5];
+        let mut n_drops = 0;
+        if p.weapon != W_PISTOL {
+            drops[n_drops] = gun_loot(p.weapon);
+            n_drops += 1;
+        }
+        if sec > 0 && sec - 1 != W_PISTOL && sec - 1 != p.weapon {
+            drops[n_drops] = gun_loot(sec - 1);
+            n_drops += 1;
+        }
+        // (on the floor, `armor` counts bleed-out ticks, so only a standing death drops armor)
+        if p.alive == 1 && p.armor > 0 {
+            drops[n_drops] = LOOT_ARMOR;
+            n_drops += 1;
+        }
+        if gadget > 0 && n_gadget > 0 {
+            drops[n_drops] = LOOT_FRAG + gadget - 1;
+            n_drops += 1;
+        }
+        if wears_ghillie(room, w, s) {
+            drops[n_drops] = LOOT_GHILLIE;
+            n_drops += 1;
+        }
+        const AROUND: [(i32, i32); 5] = [(BOX_R + 40, 0), (0, BOX_R + 40), (-(BOX_R + 40), 0), (0, -(BOX_R + 40)), (BOX_R + 30, BOX_R + 30)];
+        for (i, &kind) in drops[..n_drops].iter().enumerate() {
+            let (ox, oy) = AROUND[i];
+            // off the crate where there's floor, on it where there's a wall
+            let (lx, ly) = if circle_hits_wall(m, p.x + ox, p.y + oy, 1) { (p.x, p.y) } else { (p.x + ox, p.y + oy) };
+            if let Some(slot) = w.loot.iter().position(|l| l.active == 0) {
+                w.loot[slot] = Loot { x: lx, y: ly, kind, active: 1 };
+            }
+        }
+    }
+}
+
+/// Returns true if the night just ended.
+pub fn check_end(room: &mut Room, w: &World, t: u32, tick: u32) -> bool {
+    // 7. end of match
+    // once every human is down, don't make them watch bots fight: end now
+    let humans_in = (0..MAXP).any(|i| room.is_bot[i] == 0 && room.players[i] != anchor_lang::prelude::Pubkey::default());
+    // a human only counts if their browser is still sending input (no ghost rooms full of bots)
+    let humans_alive = (0..MAXP).any(|i| {
+        room.is_bot[i] == 0
+            && room.players[i] != anchor_lang::prelude::Pubkey::default()
+            && w.players[i].alive != 0
+            && (t < IDLE_TICKS || tick.saturating_sub(w.players[i].last_input_tick) <= IDLE_TICKS)
+    });
+    // (end_tick == END_REQUEST: the host ended the night early)
+    // duos: the night is over when only one team is left
+    let last_team = duos(room) && {
+        let mut team = u32::MAX;
+        let mut one = true;
+        for s in 0..MAXP {
+            if w.players[s].alive != 0 {
+                let tm = (s / 2) as u32;
+                if team == u32::MAX { team = tm; } else if team != tm { one = false; }
+            }
+        }
+        one
+    };
+    if room.alive_count <= 1 || last_team || t >= room.match_ticks() || (humans_in && !humans_alive) || room.end_tick == END_REQUEST {
+        // rank survivors by hp+armor, then kills
+        let mut survivors: [(u32, u32, usize); MAXP] = [(0, 0, 0); MAXP];
+        let mut n = 0;
+        for s in 0..MAXP {
+            if w.players[s].alive != 0 {
+                let standing = if w.players[s].alive == 1 { w.players[s].hp + w.players[s].armor + 1000 } else { 0 };
+                survivors[n] = (standing, room.kills[s], s);
+                n += 1;
+            }
+        }
+        let sv = &mut survivors[..n];
+        // insertion sort: the standard library's stable sort adds ~10 KB for at most 8 entries
+        for i in 1..sv.len() {
+            let mut j = i;
+            while j > 0 && (sv[j].0, sv[j].1, core::cmp::Reverse(sv[j].2)) > (sv[j - 1].0, sv[j - 1].1, core::cmp::Reverse(sv[j - 1].2)) {
+                sv.swap(j, j - 1);
+                j -= 1;
+            }
+        }
+        for (rank, &(_, _, s)) in sv.iter().enumerate() {
+            room.place[s] = rank as u32 + 1;
+        }
+        room.winner = (0..MAXP).find(|&s| room.place[s] == 1).map(|s| s as u32).unwrap_or(NO_SEAT);
+        room.status = ST_ENDED;
+        room.end_tick = tick;
+        return true;
+    }
+    false
+}
