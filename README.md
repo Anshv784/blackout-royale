@@ -78,3 +78,83 @@ How the money is kept safe: [docs/staking.md](docs/staking.md).
 flowchart LR
     P["🎮 <b>Player</b><br/>browser · React + Three.js<br/><br/>session key signs every move<br/>wallet only buys tickets"]
     T["🔒 <b>MagicBlock rollup in a TEE</b><br/><br/>World · sealed true positions<br/>View × 8 · one per player<br/>Recorder · sealed until lights on<br/>crank 20 ticks/s · VRF seed"]
+    S["◎ <b>Solana</b><br/><br/>rooms · banks · tickets<br/>settle · leaderboard"]
+    W(["🏆 Winner"])
+
+    P -- "moves & shots" --> T
+    T -. "your View only" .-> P
+    P -- "buy_ticket" --> S
+    T -- "lights on:<br/>commit + Magic Action" --> S
+    S -- "whole pot" --> W
+```
+
+Deep dive: [docs/architecture.md](docs/architecture.md).
+
+## Live on devnet
+
+| | Address |
+|---|---|
+| Program | [`Bnubudx8dh5skgYdmQSpWnnAap1vLiNeuydxJCTCLYNt`](https://explorer.solana.com/address/Bnubudx8dh5skgYdmQSpWnnAap1vLiNeuydxJCTCLYNt?cluster=devnet) |
+| Admin / upgrade authority | [`R1XNVTfYJLLkH26gy1YmKTwRSDE5SJkgvkHGvVShURr`](https://explorer.solana.com/address/R1XNVTfYJLLkH26gy1YmKTwRSDE5SJkgvkHGvVShURr?cluster=devnet) |
+| Leaderboard | [`3HWSNqZtMhMBbUY4Nj3bYPg79KLGRLSjGeQBkDvp3hda`](https://explorer.solana.com/address/3HWSNqZtMhMBbUY4Nj3bYPg79KLGRLSjGeQBkDvp3hda?cluster=devnet) |
+
+Every room address is listed in [docs/addresses.md](docs/addresses.md).
+
+## Quick start
+
+```bash
+# play locally against the devnet deployment
+cd app
+npm install
+npm run dev          # http://localhost:5173
+```
+
+You can play as a guest straight away: the browser makes a throwaway session key, and rollup transactions are free. A wallet is only needed for staked tables.
+
+To build and deploy your own copy of the program, see [docs/deploy.md](docs/deploy.md).
+
+## Repository layout
+
+```
+programs/blackout/     Anchor program: rules, simulation, money (Rust)
+  src/sim/             the game simulation (movement, vision, bots, zone, loot)
+  src/instructions/    admin, lobby, night, stake, setup
+app/                   the game client (React, Three.js, Vite)
+  src/chain/           program client, account layouts, IDL
+  src/game/            session, input, audio, verification
+  src/scene/           3D maps, characters, effects
+  src/ui/              screens and HUD
+shared/                map source files shared by program and client
+scripts/               admin, deploy and end-to-end test scripts
+worker/                Cloudflare Worker: static hosting + small API
+docs/                  documentation
+```
+
+## Documentation
+
+| Doc | What's in it |
+|---|---|
+| [Gameplay](docs/gameplay.md) | Controls, vision and sound, weapons, gadgets, the zone, modifiers |
+| [Architecture](docs/architecture.md) | Accounts, the TEE, sessions, ticks, VRF, the reveal |
+| [Staked nights](docs/staking.md) | Tickets, the bank, settle, carry-over, safety checks |
+| [Development](docs/development.md) | Running locally, tests, project scripts |
+| [Deploying](docs/deploy.md) | Building, deploying the program, creating rooms |
+| [Addresses](docs/addresses.md) | Every devnet account |
+
+## Tests
+
+```bash
+cargo test --manifest-path programs/blackout/Cargo.toml   # simulation + rules (49 tests)
+npx tsx scripts/e2e_money.ts 900                          # real-money rules on devnet
+npx tsx scripts/e2e_lobby.ts 4 8                          # lobby time limits on devnet
+```
+
+## Hackathon
+
+BLACKOUT is built for the **[Dev3pack University Hackathon](https://app.dev3pack.xyz/)**. The home screen links to the hackathon and to [MagicBlock](https://www.magicblock.xyz/), whose Ephemeral Rollups, TEE privacy, VRF and cranks the game runs on.
+
+## Built with
+
+- [Solana](https://solana.com) and [Anchor](https://www.anchor-lang.com)
+- [MagicBlock](https://www.magicblock.xyz/): Ephemeral Rollups, TEE access control, VRF and cranks
+- [React Three Fiber](https://r3f.docs.pmnd.rs), [three.js](https://threejs.org) and [Vite](https://vite.dev)
