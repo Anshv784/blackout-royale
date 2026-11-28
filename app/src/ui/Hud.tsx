@@ -292,3 +292,199 @@ export function Hud({ session }: { session: Session }) {
                 <i />
               </span>
             ) : (
+              <b>{me.mag}</b>
+            )}
+            <FireMode weapon={me.weapon} />
+          </div>
+          <AmmoTicks mag={me.reload > 0 ? 0 : me.mag} max={MAX_MAG[me.weapon]} />
+        </div>
+      </div>
+      <div className="aim-hint" style={{ display: "none" }}>{aim}</div>
+    </div>
+  );
+}
+
+const fmt = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+
+
+/** Big centre-screen moments: kills, streaks, the zone moving, the final few. */
+function Banners() {
+  const [list, setList] = useState<Banner[]>([]);
+  useEffect(() => {
+    const off = onBanner((b) => setList((l) => [...l.slice(-2), b]));
+    const t = setInterval(() => setList((l) => l.filter((b) => performance.now() - b.at < 2600)), 300);
+    return () => {
+      off();
+      clearInterval(t);
+    };
+  }, []);
+  return (
+    <div className="banners">
+      {list.map((b) => (
+        <div key={b.id} className={`banner ${b.tone}`}>
+          <b>{b.text}</b>
+          {b.sub && <small>{b.sub}</small>}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** Sprint stamina: only shows while it isn't full. Smooth: read from the prediction every frame. */
+function Stamina({ session }: { session: Session }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    let raf = 0;
+    const loop = () => {
+      raf = requestAnimationFrame(loop);
+      const el = ref.current;
+      if (!el) return;
+      const fat = session.predMoved >>> 8;
+      const winded = (session.predMoved & 4) !== 0;
+      const left = 1 - fat / FATIGUE_MAX;
+      el.style.opacity = fat > 0 ? "1" : "0";
+      el.classList.toggle("winded", winded);
+      (el.firstChild as HTMLElement).style.width = `${left * 100}%`;
+    };
+    loop();
+    return () => cancelAnimationFrame(raf);
+  }, [session]);
+  return (
+    <div className="bar stamina" ref={ref}>
+      <i />
+      <span>SPRINT</span>
+    </div>
+  );
+}
+
+/** PUBG-style heading strip: where you're facing, with the next safe zone marked. */
+function Compass({ session }: { session: Session }) {
+  const strip = useRef<HTMLDivElement>(null);
+  const zone = useRef<HTMLElement>(null);
+  const deg = useRef<HTMLElement>(null);
+  const dropM = useRef<HTMLElement>(null);
+  const bountyM = useRef<HTMLElement>(null);
+  const PX = 4; // pixels per degree
+  useEffect(() => {
+    let raf = 0;
+    const bearingOf = (rad: number) => (((rad * 180) / Math.PI + 90) % 360 + 360) % 360;
+    const loop = () => {
+      raf = requestAnimationFrame(loop);
+      const a = controls.view === "chase" ? controls.camYaw : angleToRad(session.input.aim);
+      const b = bearingOf(a);
+      if (strip.current) strip.current.style.transform = `translateX(${240 - (b + 360) * PX}px)`;
+      if (deg.current) deg.current.textContent = String(Math.round(b) % 360).padStart(3, "0");
+      const r = session.room;
+      const p = session.myPos();
+      if (zone.current && r && p) {
+        const zb = bearingOf(Math.atan2(r.next.y - p.y, r.next.x - p.x));
+        let d = zb - b;
+        d = ((d + 540) % 360) - 180;
+        const far = Math.hypot(r.next.x - p.x, r.next.y - p.y) > r.next.r * 0.6;
+        zone.current.style.opacity = far && Math.abs(d) < 58 ? "1" : "0";
+        zone.current.style.transform = `translateX(${d * PX}px)`;
+      }
+      const mark = (el: HTMLElement | null, bearing: number | null) => {
+        if (!el) return;
+        if (bearing === null) {
+          el.style.opacity = "0";
+          return;
+        }
+        const dd = ((bearing - b + 540) % 360) - 180;
+        el.style.opacity = Math.abs(dd) < 58 ? "1" : "0";
+        el.style.transform = `translateX(${dd * PX}px)`;
+      };
+      const now = performance.now();
+      const dr = session.drop;
+      mark(dropM.current, dr && p && now - dr.at < 4000 ? bearingOf(Math.atan2(dr.y - p.y, dr.x - p.x)) : null);
+      const bo = session.bounty;
+      mark(bountyM.current, bo && now - bo.at < 6000 ? bearingOf((bo.angle / 65536) * Math.PI * 2) : null);
+    };
+    loop();
+    return () => cancelAnimationFrame(raf);
+  }, [session]);
+  const marks: JSX.Element[] = [];
+  for (let k = 0; k < 360 * 3; k += 15) {
+    const v = k % 360;
+    const label = { 0: "N", 45: "NE", 90: "E", 135: "SE", 180: "S", 225: "SW", 270: "W", 315: "NW" }[v];
+    marks.push(
+      <i key={k} style={{ left: k * PX }} className={label ? (label.length === 1 ? "card" : "mid") : ""}>
+        {label ?? v}
+      </i>,
+    );
+  }
+  return (
+    <div className="compass">
+      <div className="cmp-window">
+        <div className="cmp-strip" ref={strip}>
+          {marks}
+        </div>
+        <em className="cmp-zone" ref={zone} title="next safe zone" />
+        <em className="cmp-drop" ref={dropM} title="supply drop" />
+        <em className="cmp-bounty" ref={bountyM} title="kill leader" />
+      </div>
+      <b className="cmp-deg" ref={deg}>000</b>
+    </div>
+  );
+}
+
+/** Third person needs the mouse captured: say so whenever it isn't. */
+/** The moment you die: colour drains, a stamp, the body falls on screen; the results come a beat later. */
+function DeathScreen({ line, children }: { line: React.ReactNode; children: React.ReactNode }) {
+  const [card, setCard] = useState(false);
+  useEffect(() => {
+    const t = setTimeout(() => setCard(true), 2600);
+    return () => clearTimeout(t);
+  }, []);
+  return (
+    <>
+      <div className="death-grade" />
+      {!card && (
+        <div className="death-stamp">
+          <b>ELIMINATED</b>
+          {line && <small>{line}</small>}
+        </div>
+      )}
+      {card && <div className="death-card-in">{children}</div>}
+    </>
+  );
+}
+
+function ClickToPlay() {
+  const [locked, setLocked] = useState(!!document.pointerLockElement);
+  const [, tick] = useState(0);
+  useEffect(() => {
+    const f = () => setLocked(!!document.pointerLockElement);
+    document.addEventListener("pointerlockchange", f);
+    const t = setInterval(() => tick((x) => x + 1), 500); // follows view / menu changes
+    return () => {
+      document.removeEventListener("pointerlockchange", f);
+      clearInterval(t);
+    };
+  }, []);
+  if (locked || controls.view !== "chase" || controls.menu || matchMedia("(pointer:coarse)").matches) return null;
+  return (
+    <div className="click-to-play">
+      <b>CLICK TO PLAY</b>
+      <small>mouse turns · WASD moves · click fire · right-click aim · Shift (tap) run · wheel swaps · Space jump · C sneak · Ctrl prone · B emote · Esc menu</small>
+    </div>
+  );
+}
+
+/** Duos: your partner's health, even when they're out of your light (partners always see each other). */
+function Partner({ view, room, mySeat }: { view: NonNullable<ReturnType<typeof useStore.getState>["view"]>; room: NonNullable<ReturnType<typeof useStore.getState>["room"]>; mySeat: number | null }) {
+  if (mySeat === null) return null;
+  const mate = mySeat ^ 1;
+  const p = view.players.find((x) => x.seat === mate);
+  const dead = room.alive[mate] === 0;
+  const down = p ? (p.flags & 16) !== 0 : false;
+  return (
+    <div className="partner" style={{ ["--c" as any]: SEAT_COLORS[mate] }}>
+      <span>PARTNER · {room.names[mate] || "—"}</span>
+      <div className={`pt-bar ${down ? "down" : ""}`}>
+        <i style={{ width: dead ? "0%" : `${down ? 100 : p?.hp ?? 0}%` }} />
+      </div>
+      <em>{dead ? "OUT" : down ? "DOWN · go revive" : `${p?.hp ?? "?"} HP`}</em>
+    </div>
+  );
+}
