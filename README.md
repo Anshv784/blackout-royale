@@ -23,9 +23,9 @@ Up to 8 players drop into a dark map for five minutes. Every position, bullet an
 
 <br>
 
-<img src="docs/assets/partners.png" alt="Dev3pack · Solana · MagicBlock · ElevenLabs" width="720">
+<img src="docs/assets/partners.png" alt="Dev3pack · Solana Mobile Seeker · MagicBlock · ElevenLabs" width="720">
 
-<sub>Built for the <a href="https://app.dev3pack.xyz/">Dev3pack University Hackathon</a> · on <a href="https://solana.com">Solana</a> · powered by <a href="https://www.magicblock.xyz/">MagicBlock</a> · voiced by <a href="https://elevenlabs.io">ElevenLabs</a></sub>
+<sub>Built for the <a href="https://app.dev3pack.xyz/">Dev3pack University Hackathon</a> · on <a href="https://solana.com">Solana</a> and the <a href="https://solanamobile.com/seeker">Solana Mobile Seeker</a> · powered by <a href="https://www.magicblock.xyz/">MagicBlock</a> · voiced by <a href="https://elevenlabs.io">ElevenLabs</a></sub>
 
 </div>
 
