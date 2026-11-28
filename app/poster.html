@@ -1,0 +1,26 @@
+<!doctype html><html><head><meta charset="utf-8">
+<link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@700&family=JetBrains+Mono:wght@600&display=swap" rel="stylesheet">
+<style>
+html,body{margin:0;background:#000}
+#poster{position:relative;width:1200px;height:1200px;overflow:hidden;background:#04050a}
+#r{position:absolute;inset:0}
+.shade{position:absolute;left:0;right:0;top:0;height:300px;background:linear-gradient(#000d,#0000);pointer-events:none}
+.shade2{position:absolute;left:0;right:0;bottom:0;height:170px;background:linear-gradient(#0000,#000c);pointer-events:none}
+.cap{position:absolute;top:40px;left:40px;right:40px;text-align:center;font:700 66px/1.08 'Chakra Petch',sans-serif;color:#fff;text-shadow:0 4px 22px #000}
+.cap b{color:#ffd166}
+.pts{position:absolute;font:700 34px 'Chakra Petch';color:#ffd166;text-shadow:0 0 18px rgba(255,190,80,.9),0 2px 6px #000}
+.tag{position:absolute;bottom:36px;left:46px;right:46px;display:flex;align-items:center;justify-content:space-between;font:600 24px 'JetBrains Mono',monospace;color:#e8e2d0;letter-spacing:.06em}
+.brand{display:flex;align-items:center;gap:12px;font:700 30px 'Chakra Petch';letter-spacing:.12em;color:#fff}
+.brand img{width:46px;height:46px}
+</style></head><body>
+<div id="poster">
+  <div id="r"></div>
+  <div class="shade"></div><div class="shade2"></div>
+  <div class="cap">farming <b>@magicalquests</b> points<br>in the dark be like 🔦</div>
+        <div class="pts" style="left:150px;top:410px;transform:rotate(-12deg)">+10 ✨</div>
+  <div class="pts" style="left:440px;top:395px;transform:rotate(8deg);font-size:28px">+5</div>
+  <div class="pts" style="left:95px;top:610px;transform:rotate(-5deg);font-size:28px">+25 ✨</div>
+  <div class="tag"><span class="brand"><img src="/favicon.svg">BLACKOUT</span></div>
+</div>
+<script type="module" src="/src/poster.tsx"></script>
+</body></html>
