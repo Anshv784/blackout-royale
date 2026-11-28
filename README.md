@@ -17,6 +17,8 @@ Up to 8 players drop into a dark map for five minutes. Every position, bullet an
 <img src="https://img.shields.io/badge/Rust-program-CE422B?style=flat-square&logo=rust&logoColor=white&labelColor=2b2d35" alt="Rust">
 <img src="https://img.shields.io/badge/React-Three.js-61DAFB?style=flat-square&logo=react&logoColor=61DAFB&labelColor=2b2d35" alt="React and Three.js">
 <img src="https://img.shields.io/badge/TypeScript-client-3178C6?style=flat-square&logo=typescript&logoColor=white&labelColor=2b2d35" alt="TypeScript">
+<img src="https://img.shields.io/badge/Android-Seeker%20%C2%B7%20MWA-3DDC84?style=flat-square&logo=android&logoColor=white&labelColor=2b2d35" alt="Android, Seeker, Mobile Wallet Adapter">
+<img src="https://img.shields.io/badge/Godot-4-478CBF?style=flat-square&logo=godotengine&logoColor=white&labelColor=2b2d35" alt="Godot 4">
 
 </div>
 
@@ -59,6 +61,10 @@ There's no game server. The rules, the bots, the zone and the hit detection are 
 **Modes:** solo or duos, 2 to 8 seats, easy, medium or hard bots.
 
 Full rules: [docs/gameplay.md](docs/gameplay.md).
+
+## On your phone (Solana Mobile · Seeker)
+
+BLACKOUT also comes as a **native Android app** in [`mobile/`](mobile/), built for the Seeker: Godot for the game, Rust for the rules and the Solana client, and Solana Mobile's **Mobile Wallet Adapter** for the phone wallet (Phantom, Solflare, Seed Vault). It plays in the same rooms as the web game, so phone and browser players meet in the same lobbies. The APK is on the [Releases](https://github.com/Anshv784/blackout-royale/releases) page.
 
 ## Staked nights: winner takes all
 
@@ -127,6 +133,7 @@ app/                   the game client (React, Three.js, Vite)
 shared/                map source files shared by program and client
 scripts/               admin, deploy and end-to-end test scripts
 worker/                Cloudflare Worker: static hosting + small API
+mobile/                native Android app (Godot + Rust + Mobile Wallet Adapter)
 docs/                  documentation
 ```
 
