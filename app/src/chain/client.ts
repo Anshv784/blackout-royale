@@ -472,3 +472,206 @@ export class BlackoutClient {
   expireLobbyIx(roomId: bigint) {
     return ix("expire_lobby", {}, [r(this.publicKey, true), w(roomPda(roomId))]);
   }
+
+  /** a guest in a free room asks the host to start the night */
+  askStartIx(roomId: bigint) {
+    return ix("ask_start", {}, [r(this.publicKey, true), w(roomPda(roomId))]);
+  }
+
+  /** Update your look while seated (lobby or results); in a lobby, `emote` 128-255 plays your
+   *  emote for the table (a counter the others watch). */
+  setLookIx(roomId: bigint, look: number[], emote = 0) {
+    return ix("set_look", { look, emote }, [r(this.publicKey, true), w(roomPda(roomId))]);
+  }
+
+  heartbeatIx(roomId: bigint) {
+    return ix("heartbeat", {}, [r(this.publicKey, true), w(roomPda(roomId))]);
+  }
+
+  leaveIx(roomId: bigint, seat: number) {
+    const view = viewPda(roomId, seat);
+    return ix("leave", { seat }, [
+      w(roomPda(roomId)),
+      w(view),
+      w(permissionPdaFromAccount(view)),
+      w(this.publicKey, true),
+      r(PERMISSION_PROGRAM_ID),
+      w(EPHEMERAL_VAULT_ID),
+      r(MAGIC_PROGRAM_ID),
+    ]);
+  }
+
+  startIx(roomId: bigint, fillTo: number) {
+    const keys = [
+      w(this.publicKey, true),
+      w(roomPda(roomId)),
+      w(worldPda(roomId)),
+      w(VRF_EPHEMERAL_QUEUE),
+      r(MAGIC_PROGRAM_ID),
+      r(programIdentityPda()),
+      r(VRF_PROGRAM_ID),
+      r(SLOT_HASHES),
+      r(SystemProgram.programId),
+    ];
+    for (let s = 0; s < MAXP; s++) keys.push(w(viewPda(roomId, s)));
+    for (const rp of recPdas(roomId)) keys.push(w(rp));
+    return ix("start_match", { fill_to: fillTo, client_seed: Math.floor(Math.random() * 256) }, keys);
+  }
+
+  fallbackSeedIx(roomId: bigint) {
+    return ix("fallback_seed", {}, [r(this.publicKey, true), w(roomPda(roomId)), w(worldPda(roomId))]);
+  }
+
+  /** Hot path: hand-encoded, never confirmed. */
+  inputIx(roomId: bigint, dx: number, dy: number, aim: number, buttons: number, seq: number) {
+    const data = Buffer.alloc(8 + 1 + 1 + 2 + 1 + 4 + 1);
+    IX_INPUT.copy(data, 0);
+    data.writeInt8(Math.max(-127, Math.min(127, Math.round(dx))), 8);
+    data.writeInt8(Math.max(-127, Math.min(127, Math.round(dy))), 9);
+    data.writeUInt16LE(aim & 0xffff, 10);
+    data.writeUInt8(buttons & 0xff, 12);
+    data.writeUInt32LE(seq >>> 0, 13);
+    // bits 8-15 of `buttons`: how far a grenade thrown now should fly (0 = the default lob)
+    data.writeUInt8((buttons >>> 8) & 0xff, 17);
+    return new TransactionInstruction({
+      programId: PROGRAM_ID,
+      keys: [r(this.publicKey, true), r(roomPda(roomId)), w(worldPda(roomId))],
+      data,
+    });
+  }
+
+  tickIx(roomId: bigint) {
+    const keys = [w(roomPda(roomId)), w(worldPda(roomId))];
+    for (let s = 0; s < MAXP; s++) keys.push(w(viewPda(roomId, s)));
+    for (const rp of recPdas(roomId)) keys.push(w(rp));
+    return new TransactionInstruction({ programId: PROGRAM_ID, keys, data: Buffer.from(IX_TICK) });
+  }
+
+  private recPermKeys(roomId: bigint) {
+    return recPdas(roomId).flatMap((rp) => [w(rp), w(permissionPdaFromAccount(rp))]);
+  }
+
+  /** `winnerPayout` null when a bot (or nobody) won — the bank stands in. */
+  finishIx(roomId: bigint, winnerPayout: PublicKey | null) {
+    const world = worldPda(roomId);
+    return ix("finish", {}, [
+      w(this.publicKey, true),
+      w(roomPda(roomId)),
+      w(world),
+      w(permissionPdaFromAccount(world)),
+      r(boardPda()),
+      r(bankPda(roomId)),
+      r(winnerPayout ?? bankPda(roomId)),
+      r(PERMISSION_PROGRAM_ID),
+      w(EPHEMERAL_VAULT_ID),
+      r(MAGIC_PROGRAM_ID),
+      w(MAGIC_CONTEXT_ID),
+      w(magicFeeVaultPdaFromValidator(TEE_VALIDATOR)),
+      ...this.recPermKeys(roomId),
+    ]);
+  }
+
+  /** `finish` and `reset` flip six permissions and derive up to 13 addresses: that sits right at
+   *  the default 200k compute limit, so give them room (rollup transactions are free). */
+  withBudget(ix: TransactionInstruction) {
+    return [ComputeBudgetProgram.setComputeUnitLimit({ units: 800_000 }), ix];
+  }
+
+  resetIx(roomId: bigint) {
+    const world = worldPda(roomId);
+    return ix("reset", {}, [
+      r(this.publicKey, true),
+      w(roomPda(roomId)),
+      w(world),
+      w(permissionPdaFromAccount(world)),
+      r(PERMISSION_PROGRAM_ID),
+      w(EPHEMERAL_VAULT_ID),
+      r(MAGIC_PROGRAM_ID),
+      ...this.recPermKeys(roomId),
+    ]);
+  }
+
+  /** Give a ticket back: rent always, stake too if no settled match used it. Anyone can send this. */
+  closeTicketIx(roomId: bigint, ticket: PublicKey, payout: PublicKey) {
+    return ix("close_ticket", {}, [w(ticket), w(bankPda(roomId)), w(payout)]);
+  }
+
+  /** Every ticket this session key bought, for reclaiming refunds. Layout (Borsh, after the 8-byte
+   *  discriminator): room_id u64 · match_no u32 · player · payout · amount u64 · expires_at i64 · consumed. */
+  async myTickets(): Promise<{ pubkey: PublicKey; roomId: bigint; matchNo: number; payout: PublicKey; amount: bigint; expiresAt: number; consumed: boolean }[]> {
+    const accounts = await this.base.getProgramAccounts(PROGRAM_ID, {
+      filters: [{ dataSize: TICKET_LEN }, { memcmp: { offset: 20, bytes: this.publicKey.toBase58() } }],
+    });
+    return accounts.map(({ pubkey, account }) => {
+      const dv = new DataView(account.data.buffer, account.data.byteOffset, account.data.length);
+      return {
+        pubkey,
+        roomId: dv.getBigUint64(8, true),
+        matchNo: dv.getUint32(16, true),
+        payout: new PublicKey(account.data.subarray(52, 84)),
+        amount: dv.getBigUint64(84, true),
+        expiresAt: Number(dv.getBigInt64(92, true)),
+        consumed: account.data[100] === 1,
+      };
+    });
+  }
+
+  /** The last match each room's bank has paid out (Bank: room_id u64 · paid_match u32 · …). */
+  async paidMatches(roomIds: bigint[]): Promise<Map<bigint, number>> {
+    const infos = await this.base.getMultipleAccountsInfo(roomIds.map((id) => bankPda(id)));
+    const out = new Map<bigint, number>();
+    infos.forEach((a, i) => a && a.data.length >= 20 && out.set(roomIds[i], new DataView(a.data.buffer, a.data.byteOffset, a.data.length).getUint32(16, true)));
+    return out;
+  }
+
+  undelegateRoomIx(roomId: bigint) {
+    return ix("undelegate_room", {}, [
+      w(this.publicKey, true),
+      w(roomPda(roomId)),
+      r(MAGIC_PROGRAM_ID),
+      w(MAGIC_CONTEXT_ID),
+      w(magicFeeVaultPdaFromValidator(TEE_VALIDATOR)),
+    ]);
+  }
+
+  closeBoardIx() {
+    return ix("close_board", {}, [w(boardPda()), w(this.publicKey, true)]);
+  }
+
+  /** Admin, at shutdown: the table fund's SOL back to the admin wallet. */
+  drainFundIx() {
+    return ix("drain_fund", {}, [w(fundPda()), w(this.publicKey, true), r(SystemProgram.programId)]);
+  }
+
+  closeRoomIx(roomId: bigint) {
+    return ix("close_room", {}, [w(roomPda(roomId)), w(bankPda(roomId)), w(this.publicKey, true)]);
+  }
+
+  /** Move an unused ticket to `roomId`'s night `matchNo` (same stake). No new stake: it moves with it. */
+  reuseTicketIx(old: { pubkey: PublicKey; roomId: bigint }, roomId: bigint, matchNo: number) {
+    const sameTable = old.roomId === roomId;
+    return ix("reuse_ticket", { room_id: new BN(roomId.toString()), match_no: matchNo }, [
+      w(old.pubkey),
+      w(bankPda(old.roomId)),
+      r(roomPda(roomId)),
+      // optional account: the program's own id stands for "none" (same table, one bank)
+      sameTable ? r(PROGRAM_ID) : w(bankPda(roomId)),
+      w(ticketPda(roomId, matchNo, this.publicKey)),
+      w(this.publicKey, true),
+      r(SystemProgram.programId),
+    ]);
+  }
+
+  buyTicketIx(roomId: bigint, matchNo: number, payout: PublicKey) {
+    return ix("buy_ticket", { room_id: new BN(roomId.toString()), match_no: matchNo, payout }, [
+      r(roomPda(roomId)),
+      w(bankPda(roomId)),
+      w(ticketPda(roomId, matchNo, this.publicKey)),
+      w(this.publicKey, true),
+      r(SystemProgram.programId),
+      r(payout),
+    ]);
+  }
+}
+
+export const decoders = { decodeRoom, decodeView, decodeWorld, decodeRecording, decodeBoard };
