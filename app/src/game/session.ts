@@ -29,6 +29,8 @@ import {
 } from "../chain/layout";
 import { inputVelocity, moveBody, moveStep, SPEED, UNIT, COUNTDOWN_TICKS, blackoutTick, BLACKOUT_TICKS } from "./sim";
 import { banner, feel } from "./feel";
+import { announce, startAnnouncer } from "./announcer";
+startAnnouncer();
 import { ClockKeeper } from "./clock";
 import { audio } from "./audio";
 import { controls } from "./controls";
@@ -398,7 +400,10 @@ export class Session {
         if (this.mySeat !== null)
           fetch("/api/seen", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ key: client.publicKey.toBase58(), net: NETWORK }), keepalive: true }).catch(() => {});
       }
-      if (r.status === ST_ENDED) audio.end();
+      if (r.status === ST_ENDED) {
+        audio.end();
+        if (this.mySeat !== null && r.winner === this.mySeat) setTimeout(() => announce("victory"), 600);
+      }
       if (r.status === ST_STARTING) this.startingSince = performance.now();
     }
     if (r.status === ST_STARTING && !this.startingSince) this.startingSince = performance.now();
