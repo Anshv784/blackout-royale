@@ -1,0 +1,13 @@
+rust/target/
+godot/.godot/
+godot/bin/
+godot/android/
+build/
+android-plugin/.gradle/
+android-plugin/build/
+android-plugin/plugin/build/
+android-plugin/local.properties
+*.apk
+*.aab
+*.keystore
+export_credentials.cfg

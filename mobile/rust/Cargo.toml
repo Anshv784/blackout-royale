@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["anchor-shim-macros", "anchor-shim", "blackout-core", "blackout-gd", "blackout-chain"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
