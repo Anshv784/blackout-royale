@@ -40,9 +40,11 @@ export const forgetFriendCode = (room: number) => {
 };
 
 /** reserve a staked table for you and your friends: a fresh code, or "busy" */
-export async function reserveTable(room: number): Promise<{ code: number } | "busy"> {
+export async function reserveTable(room: number): Promise<{ code: number } | "busy" | "open"> {
   const r = await post("reserve", { room, viewer: VIEWER });
   if (r.status === 409) return "busy";
+  // hosted without the worker (a plain static host): no friends lock, the table is just open
+  if (r.status === 404 || r.status === 405 || r.data?.code === undefined) return "open";
   if (!r.ok) throw new Error("Couldn't start a friends game. Try again.");
   rememberFriendCode(room, r.data.code);
   return { code: r.data.code };

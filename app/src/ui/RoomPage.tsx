@@ -334,7 +334,7 @@ function Lobby({ session, room }: { session: Session; room: Room }) {
   const startFriends = async () => {
     const r = await reserveTable(rid).catch(() => null);
     if (r === "busy") setTableTaken(true);
-    else if (r) setFcode(r.code);
+    else if (r && r !== "open") setFcode(r.code);
   };
   const [askKick, setAskKick] = useState<number | null>(null);
   // one room at a time: are you seated somewhere else?

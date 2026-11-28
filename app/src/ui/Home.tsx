@@ -382,6 +382,7 @@ export function Home() {
                 const r = await reserveTable(id).catch(() => null);
                 if (r === "busy") toast("Another group is using that table. Try the other one, or in a few minutes.");
                 else if (!r) toast("Couldn't start a friends game. Try again.");
+                else if (r === "open") go(`/r/${id}`);
                 else go(`/r/${id}?fc=${codeToText(r.code).replace("-", "")}`);
               }),
             );
