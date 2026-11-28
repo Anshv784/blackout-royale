@@ -36,6 +36,16 @@ func play(name: String, vol := 1.0, pitch := 1.0, pan := 0.0) -> void:
 	p.pitch_scale = pitch * randf_range(0.97, 1.03)
 	p.play()
 
+## the announcer: ElevenLabs lines in the story narrator's voice (assets/voice), one at a time
+var voice: AudioStreamPlayer
+func say(name: String) -> void:
+	if voice == null:
+		voice = AudioStreamPlayer.new()
+		add_child(voice)
+	voice.stream = load("res://assets/voice/%s.mp3" % name)
+	voice.volume_db = linear_to_db(maxf(0.0001, volume))
+	voice.play()
+
 ## a gun going off `dist` tiles away (0 = yours): far shots are quieter and lower
 func shot(weapon: int, dist := 0.0) -> void:
 	var g: Array = GUNS[clampi(weapon, 0, 7)]

@@ -208,11 +208,36 @@ func _cross() -> void:
 		cross.draw_circle(Vector2.ZERO, 2.2, c))
 	add_child(cross)
 
+## night events the announcer calls out (same lines as the web game)
+var said := {}
+var last_alive := -1
+var last_zone := ""
+func _say_once(key: String, line: String) -> void:
+	if said.has(key): return
+	said[key] = true
+	Sfx.say(line)
+
+func _announce(v: Dictionary, live: int) -> void:
+	if live < 0: return
+	if v.get("feed", []).size() > 0: _say_once("first", "first_blood")
+	var alive := int(v.get("alive_count", 0))
+	if alive != last_alive and last_alive > 0:
+		if alive == 3: _say_once("three", "final_three")
+		elif alive == 2: _say_once("two", "last_two")
+		elif alive == 1 and int(v["me"]["hp"]) > 0: _say_once("win", "victory")
+	last_alive = alive
+	var z := _zone_text(live)
+	if z != last_zone and last_zone != "":
+		if z == "ZONE CLOSING": Sfx.say("zone_moving")
+		elif z == "FINAL CIRCLE": _say_once("final", "final_circle")
+	last_zone = z
+
 func update(v: Dictionary) -> void:
 	if night_t0 < 0:
 		night_t0 = Time.get_ticks_msec() / 1000.0
 	if died_at < 0 and int(v.get("me", {}).get("hp", 1)) <= 0:
 		died_at = Time.get_ticks_msec() / 1000.0
+		_say_once("down", "youre_down")
 	heading = get_parent().cam_yaw
 	compass.queue_redraw()
 	alive_n.text = str(int(v.get("alive_count", 0)))
@@ -226,6 +251,7 @@ func update(v: Dictionary) -> void:
 		var left := maxi(0, MATCH - live) / 20
 		clock_l.text = "%d:%02d" % [left / 60, left % 60]
 		zone_l.text = _zone_text(live)
+		_announce(v, live)
 	var me: Dictionary = v["me"]
 	var hp := int(me["hp"])
 	hp_fill.anchor_right = clampf(hp / 100.0, 0.0, 1.0)
