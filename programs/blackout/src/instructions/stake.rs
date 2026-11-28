@@ -335,3 +335,147 @@ pub fn night_record(room: &Room, pot: u64) -> NightRecord {
     let mut place = [0u8; MAXP];
     for s in 0..MAXP {
         if room.is_bot[s] == 0 && room.players[s] != Pubkey::default() {
+            wallets[s] = room.payout[s];
+        }
+        kills[s] = room.kills[s].min(255) as u8;
+        place[s] = room.place[s].min(255) as u8;
+    }
+    let n = (room.feed_head as usize).min(FEED);
+    NightRecord {
+        room_id: room.room_id,
+        match_no: room.match_no,
+        stake: room.stake,
+        pot,
+        winner: room.winner.min(255) as u8,
+        wallets,
+        kills,
+        place,
+        feed_killer: room.feed[..n].iter().map(|f| f.killer.min(255) as u8).collect(),
+        feed_victim: room.feed[..n].iter().map(|f| f.victim.min(255) as u8).collect(),
+    }
+}
+
+/// Anyone may move TABLE_REFILL from the table fund into a staked table's MagicBlock wallet (the
+/// room account inside the rollup, which pays its commits). The fund signs MagicBlock's lamports
+/// transfer; MagicBlock's program checks every PDA it is given. The SOL only ever goes to one of
+/// this game's staked tables.
+pub fn handle_refill_table(ctx: Context<RefillTable>, _room_id: u64, salt: [u8; 32]) -> Result<()> {
+    // The fund signs this transfer, and a signature carries into every program it reaches. So every
+    // account handed to MagicBlock is derived here, exactly as MagicBlock derives it, and nothing
+    // else is accepted: no stand-in account or program can ever be given the fund's signature.
+    {
+        let a = &ctx.accounts;
+        let fund = a.fund.key();
+        let room = a.room.key();
+        let pda = |seeds: &[&[u8]], program: &Pubkey| Pubkey::find_program_address(seeds, program).0;
+        let lamports = pda(&[b"lamports", fund.as_ref(), room.as_ref(), &salt], &ESPL_PROGRAM);
+        require_keys_eq!(a.rent_pda.key(), pda(&[b"rent"], &ESPL_PROGRAM), BlackoutError::BadAccount);
+        require_keys_eq!(a.lamports_pda.key(), lamports, BlackoutError::BadAccount);
+        require_keys_eq!(a.delegate_buffer.key(), pda(&[b"buffer", lamports.as_ref()], &ESPL_PROGRAM), BlackoutError::BadAccount);
+        require_keys_eq!(a.delegation_record.key(), pda(&[b"delegation", lamports.as_ref()], &DELEGATION_PROGRAM), BlackoutError::BadAccount);
+        require_keys_eq!(a.delegation_metadata.key(), pda(&[b"delegation-metadata", lamports.as_ref()], &DELEGATION_PROGRAM), BlackoutError::BadAccount);
+        require_keys_eq!(a.delegation_program.key(), DELEGATION_PROGRAM, BlackoutError::BadAccount);
+        require_keys_eq!(a.room_delegation_record.key(), pda(&[b"delegation", room.as_ref()], &DELEGATION_PROGRAM), BlackoutError::BadAccount);
+    }
+    {
+        let data = ctx.accounts.room.try_borrow_data()?;
+        require!(data.len() >= 24, BlackoutError::BadAccount);
+        let stake = u64::from_le_bytes(data[16..24].try_into().unwrap());
+        require!(stake > 0, BlackoutError::NotStaked);
+    }
+    let fund = ctx.accounts.fund.to_account_info();
+    let min = Rent::get()?.minimum_balance(0);
+    require!(fund.lamports() >= TABLE_REFILL.saturating_add(TABLE_REFILL_OVERHEAD).saturating_add(min), BlackoutError::NotReady);
+    let mut data = Vec::with_capacity(41);
+    data.push(20u8);
+    data.extend_from_slice(&TABLE_REFILL.to_le_bytes());
+    data.extend_from_slice(&salt);
+    use anchor_lang::solana_program::instruction::{AccountMeta, Instruction};
+    let a = &ctx.accounts;
+    let ix = Instruction {
+        program_id: ESPL_PROGRAM,
+        accounts: vec![
+            AccountMeta::new(a.fund.key(), true),
+            AccountMeta::new(a.rent_pda.key(), false),
+            AccountMeta::new(a.lamports_pda.key(), false),
+            AccountMeta::new_readonly(ESPL_PROGRAM, false),
+            AccountMeta::new(a.delegate_buffer.key(), false),
+            AccountMeta::new(a.delegation_record.key(), false),
+            AccountMeta::new(a.delegation_metadata.key(), false),
+            AccountMeta::new_readonly(a.delegation_program.key(), false),
+            AccountMeta::new_readonly(a.system_program.key(), false),
+            AccountMeta::new(a.room.key(), false),
+            AccountMeta::new_readonly(a.room_delegation_record.key(), false),
+        ],
+        data,
+    };
+    anchor_lang::solana_program::program::invoke_signed(
+        &ix,
+        &[
+            a.fund.to_account_info(),
+            a.rent_pda.to_account_info(),
+            a.lamports_pda.to_account_info(),
+            a.espl_program.to_account_info(),
+            a.delegate_buffer.to_account_info(),
+            a.delegation_record.to_account_info(),
+            a.delegation_metadata.to_account_info(),
+            a.delegation_program.to_account_info(),
+            a.system_program.to_account_info(),
+            a.room.to_account_info(),
+            a.room_delegation_record.to_account_info(),
+        ],
+        &[&[FUND_SEED, &[ctx.bumps.fund]]],
+    )?;
+    Ok(())
+}
+
+#[derive(Accounts)]
+#[instruction(room_id: u64)]
+pub struct RefillTable<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    /// CHECK: the table fund (system-owned PDA); it signs as the transfer's payer
+    #[account(mut, seeds = [FUND_SEED], bump)]
+    pub fund: UncheckedAccount<'info>,
+    /// CHECK: the staked table (delegated room PDA; its committed copy says it's staked)
+    #[account(mut, seeds = [ROOM_SEED, &room_id.to_le_bytes()], bump)]
+    pub room: UncheckedAccount<'info>,
+    /// CHECK: MagicBlock's Ephemeral SPL Token program
+    #[account(address = ESPL_PROGRAM)]
+    pub espl_program: UncheckedAccount<'info>,
+    /// CHECK: checked by MagicBlock's program
+    #[account(mut)]
+    pub rent_pda: UncheckedAccount<'info>,
+    /// CHECK: checked by MagicBlock's program
+    #[account(mut)]
+    pub lamports_pda: UncheckedAccount<'info>,
+    /// CHECK: checked by MagicBlock's program
+    #[account(mut)]
+    pub delegate_buffer: UncheckedAccount<'info>,
+    /// CHECK: checked by MagicBlock's program
+    #[account(mut)]
+    pub delegation_record: UncheckedAccount<'info>,
+    /// CHECK: checked by MagicBlock's program
+    #[account(mut)]
+    pub delegation_metadata: UncheckedAccount<'info>,
+    /// CHECK: MagicBlock's delegation program
+    pub delegation_program: UncheckedAccount<'info>,
+    pub system_program: Program<'info, System>,
+    /// CHECK: the room's delegation record, checked by MagicBlock's program
+    pub room_delegation_record: UncheckedAccount<'info>,
+}
+
+/// Mark one of the tickets settle was handed as used. Returns its stake, or 0 for anything
+/// that isn't an unused ticket for this match (the escrow accounts, or a refunded ticket).
+pub fn use_ticket(ai: &AccountInfo, room: &Room) -> Result<u64> {
+    if *ai.owner != crate::ID || !ai.is_writable || ai.data_len() != TICKET_LEN {
+        return Ok(0);
+    }
+    let mut data = ai.try_borrow_mut_data()?;
+    let t = Ticket::try_deserialize(&mut &data[..])?;
+    if t.consumed || t.room_id != room.room_id || t.match_no != room.match_no || room.seat_of(&t.player).is_none() {
+        return Ok(0);
+    }
+    data[TICKET_LEN - 1] = 1; // `consumed` is the last field
+    Ok(t.amount)
+}
