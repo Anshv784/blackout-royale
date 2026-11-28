@@ -694,3 +694,319 @@ export class Session {
         if (v.loot.some((x) => x.id === l.id && x.kind === l.kind)) continue;
         const mine = Math.hypot(l.x - v.me.x, l.y - v.me.y) < 320 && v.me.alive === 1;
         this.looted.push({ x: l.x, y: l.y, kind: l.kind, at: now });
+        if (this.looted.length > 12) this.looted.shift();
+        if (mine && !took) {
+          took = l.kind;
+          feel.pickAt = now;
+          feel.pickKind = l.kind;
+          feel.pickFrom = { x: l.x, y: l.y };
+          audio.pickup(l.kind);
+        }
+      }
+    if (prev && v.status === ST_LIVE && prev.status === ST_LIVE && v.tick > prev.tick && v.inv.count > prev.inv.count && !took) {
+      // a gadget you didn't see the crate of (it was under you): still a pickup
+      feel.pickAt = now;
+      feel.pickKind = 9;
+      feel.pickFrom = { x: v.me.x, y: v.me.y };
+      audio.pickup(9);
+    }
+    // pickups (only while playing: a new night "changes" your gun back to the pistol)
+    if (prev && v.status === ST_LIVE && prev.status === ST_LIVE && v.tick > prev.tick && (v.me.weapon !== prev.me.weapon || v.me.hp > prev.me.hp + 10 || v.me.armor > prev.me.armor + 10 || v.me.flare > prev.me.flare + 50)) {
+      if (!took) audio.pickup();
+      const what = v.me.weapon !== prev.me.weapon ? 1 : v.me.flare > prev.me.flare + 50 ? 4 : v.me.armor > prev.me.armor + 10 ? 3 : 2;
+      this.addFx({ kind: "loot", x: v.me.x, y: v.me.y, sub: what });
+      banner(["", WEAPON_NAME[v.me.weapon] ?? "WEAPON", "+ HEALTH", "+ ARMOR", "FLARE: YOU SEE EVERYONE"][what], "event", what === 1 ? FIRE_MODE[v.me.weapon] : undefined);
+    }
+    if (prev && prev.me.reload === 0 && v.me.reload > 0) {
+      // the animation and the sounds run over the gun's real reload time (ticks of 50 ms)
+      feel.reloadAt = now;
+      feel.reloadDur = v.me.reload * 50;
+      audio.reload(v.me.weapon, feel.reloadDur / 1000);
+    }
+    // the HUD re-renders on every store change; phones get it 8 times a second instead of 20
+    // (the 3D scene reads this.view directly every frame, so movement stays smooth)
+    if (!TOUCH || now - this.hudAt > 120 || v.me.alive !== prev?.me.alive || v.status !== prev?.status) {
+      this.hudAt = now;
+      useStore.getState().set({ view: v });
+    }
+  }
+
+  private pushSample(p: VisPlayer, tick: number, now: number) {
+    let tr = this.tracks.get(p.seat);
+    if (!tr) {
+      tr = { seat: p.seat, samples: [], lastSeen: now, visible: true };
+      this.tracks.set(p.seat, tr);
+    }
+    if (!tr.visible && now - tr.lastSeen > 300) tr.samples = [];
+    tr.visible = true;
+    tr.lastSeen = now;
+    // stamp by the server's tick, not by arrival: on mobile data updates arrive in bursts,
+    // and arrival times would bunch them up and make players lurch
+    tr.samples.push({ t: this.tickTime(tick), tick, x: p.x, y: p.y, aim: p.aim, hp: p.hp, weapon: p.weapon, flags: p.flags });
+    if (tr.samples.length > 12) tr.samples.shift();
+  }
+
+  addFx(f: Omit<Fx, "id" | "at">) {
+    this.fx.push({ ...f, id: ++fxId, at: performance.now() });
+    if (this.fx.length > 80) this.fx.splice(0, this.fx.length - 80);
+  }
+
+  /** Called every animation frame by the scene. */
+  frame() {
+    const now = performance.now();
+    audio.ambientTick();
+    const dt = Math.min(200, now - this.lastFrame);
+    this.lastFrame = now;
+    const v = this.view;
+    const live = this.room?.status === ST_LIVE && v?.me.alive;
+    if (live && this.predValid) {
+      this.predAcc += dt;
+      // allowed lead: about a one-way trip of ticks, at least 2, at most 8. (Tried a round trip:
+      // when the TEE ticks slower than real time, a longer lead only turns short waits into
+      // snap-backs. Measured: more snaps at 500 ms injected lag.)
+      const lead = Math.max(2, Math.min(8, Math.round(this.rtt / 100) + 2));
+      while (this.predAcc >= 50) {
+        if (this.predTick >= this.serverTick + lead) {
+          // the server hasn't caught up: hold here instead of running off and snapping back
+          this.predAcc = Math.min(this.predAcc, 50);
+          this.holds++;
+          break;
+        }
+        this.predAcc -= 50;
+        this.predTick++;
+        this.predPrev = { ...this.pred };
+        const down = v?.me.alive === DOWNED;
+        const [speed, sp, word] = moveStep(this.predMoved, this.input.buttons, this.input.dx, this.input.dy, down);
+        const [vx, vy] = inputVelocity(this.input.dx, this.input.dy, speed);
+        const jumping = ((word >> 4) & 0xf) !== 0;
+        this.hist.set(this.predTick, [vx, vy, jumping ? 1 : 0]);
+        if (this.hist.size > 64) this.hist.delete(this.hist.keys().next().value!);
+        const ox = this.pred.x;
+        const oy = this.pred.y;
+        moveBody(this.pred, vx, vy, jumping ? [] : this.crates);
+        const m = ox !== this.pred.x || oy !== this.pred.y;
+        this.predMoved = (m ? 1 : 0) | (sp && m ? word : word & ~2);
+        this.predSpeed = speed;
+        this.sprinting = sp;
+      }
+    } else {
+      this.predAcc = 0;
+      this.sprinting = false;
+    }
+    this.maybeSendInput(now);
+  }
+
+  setInput(dx: number, dy: number, aim: number, buttons: number) {
+    this.input = { dx: Math.round(dx), dy: Math.round(dy), aim: aim & 0xffff, buttons };
+  }
+
+  private maybeSendInput(now: number) {
+    if (this.mySeat === null || !this.room) return;
+    const st = this.room.status;
+    if (st !== ST_LIVE && st !== ST_COUNTDOWN) return;
+    if (this.view && !this.view.me.alive) return;
+    const i = this.input;
+    const s = this.sent;
+    const aimDelta = Math.min(Math.abs(i.aim - s.aim), 65536 - Math.abs(i.aim - s.aim));
+    const changed = i.dx !== s.dx || i.dy !== s.dy || i.buttons !== s.buttons;
+    // aim must track the crosshair closely, or shots land where you aimed a moment ago:
+    // while firing every small correction goes out, otherwise anything over ~0.8°
+    const firing = (i.buttons & 1) === 1;
+    const aimChanged = firing ? aimDelta > 30 : aimDelta > 150;
+    const since = now - this.lastSendAt;
+    // on a slow link every transaction queues behind the last: send less often so they don't pile up
+    const slow = this.rtt > 350;
+    const gap = slow ? 90 : 40;
+    // the last input never came back (lost on the way, or dropped): send the current state again
+    // instead of waiting for the half-second heartbeat. A lost "stop" would otherwise keep you
+    // walking on the server and snap you back.
+    const unacked = this.seq > this.ackSeq && since >= Math.max(120, Math.min(600, this.rtt * 1.4));
+    if ((changed && since >= gap) || (aimChanged && since >= (firing ? gap : gap + 10)) || unacked || since >= 500) {
+      this.lastSendAt = now;
+      this.sent = { ...i };
+      const seq = ++this.seq;
+      this.sentAt.set(seq, now);
+      if (this.sentAt.size > 50) this.sentAt.delete(this.sentAt.keys().next().value!);
+      this.txSent++;
+      client
+        .sendEr([client.inputIx(this.roomId, i.dx, i.dy, i.aim, i.buttons, seq)], { confirm: false })
+        .then((sig) => (useStore.getState().stats.lastSig = sig))
+        .catch(() => {});
+    }
+  }
+
+  /**
+   * Keep the night moving if MagicBlock's crank stops. One browser drives (the lowest seated
+   * human); the others step in only if it goes quiet too. See clock.ts for why it waits.
+   */
+  private clockN = 0;
+  private clock = new ClockKeeper(() => {
+    // a different compute limit each time makes every tick a distinct transaction (no duplicate drops)
+    const cu = 1_400_000 - (++this.clockN % 997);
+    return client.sendEr([ComputeBudgetProgram.setComputeUnitLimit({ units: cu }), client.tickIx(this.roomId)], { confirm: false });
+  });
+  private keepClock() {
+    const r = this.room;
+    if (!r || this.closed || this.mySeat === null) return;
+    if (r.status !== ST_LIVE && r.status !== ST_COUNTDOWN) return this.clock.reset();
+    let driver = this.mySeat;
+    for (let i = 0; i < r.players.length; i++)
+      if (r.isBot[i] === 0 && !r.players[i].equals(PublicKey.default)) {
+        driver = i;
+        break;
+      }
+    this.clock.step(performance.now(), performance.now() - this.lastRoomTickAt, r.tick, this.mySeat === driver);
+  }
+
+  /** Room upkeep any client may do: nothing here needs a server. */
+  private lastBeat = 0;
+
+  private duties() {
+    const r = this.room;
+    if (!r || this.closed || this.mySeat === null) return;
+    const now = performance.now();
+    // keep-alive even when the tab is in the background (rAF stops, timers don't):
+    // the chain ends a night when no living human has sent input for 10 s
+    if (r.status === ST_LIVE || r.status === ST_COUNTDOWN) this.maybeSendInput(now);
+    // lobby presence (free, gasless)
+    if ((r.status === ST_LOBBY || r.status === ST_REVEALED) && now - this.lastBeat > 8000) {
+      this.lastBeat = now;
+      client.sendEr([client.heartbeatIx(this.roomId)], { confirm: false }).catch(() => {});
+    }
+    // (crank fallback lives in keepClock, at 20 Hz)
+    // VRF fallback after ~6 s
+    if (r.status === ST_STARTING && this.startingSince && now - this.startingSince > 6500 && (now | 0) % 1000 < 110) {
+      client.sendEr([client.fallbackSeedIx(this.roomId)], { confirm: false }).catch(() => {});
+    }
+    // a staked table pays MagicBlock for each payout from its own wallet in the rollup: when that
+    // runs low, top it up from the table fund (topped up by the admin). Checked about
+    // once a minute by seated stakers' games, staggered by seat; the session key pays the network fee.
+    if (r.status === ST_LOBBY && r.stake > 0n && now - this.lastRefillCheck > 60_000 + this.mySeat * 7_000) {
+      this.lastRefillCheck = now;
+      const id = this.roomId;
+      client
+        .tableNeedsRefill(id)
+        .then((low) => (low ? client.sendBase([client.refillTableIx(id)]) : null))
+        .catch(() => {});
+    }
+    // a free lobby past its time limit: a public one starts itself with bots, a private one is
+    // cleared so the room frees up (anyone may do either; staggered by seat)
+    const limit = lobbyDeadline(r);
+    if (limit !== null && Date.now() / 1000 >= limit + 2 + this.mySeat * 1.5 && now - this.lastAutoStart > 4000) {
+      this.lastAutoStart = now;
+      const ix = r.unlisted ? client.expireLobbyIx(this.roomId) : client.startIx(this.roomId, r.maxPlayers);
+      client.sendEr([ix], { confirm: false }).catch(() => {});
+    }
+    // a staked table has no host: when it's full, or its countdown has run out, the seated players'
+    // games start it (staggered by seat; the program checks the timer, an early try just fails)
+    if (r.status === ST_LOBBY && r.stake > 0n && now - this.lastAutoStart > 3000) {
+      const due = stakedStartAt(r);
+      if (due !== null && Date.now() / 1000 >= due + 1 + this.mySeat * 1.5) {
+        this.lastAutoStart = now;
+        client.sendEr([client.startIx(this.roomId, 0)], { confirm: false }).catch(() => {});
+      }
+    }
+    // the room reopens on its own REOPEN_AFTER_MS after the lights come on, so one open replay tab
+    // can't hold it (a staked table has no host to close it). Players still watching keep their
+    // replay on screen; it's already loaded. Staggered by seat; a late try just fails.
+    if (r.status === ST_REVEALED && this.revealedSince && now - this.revealedSince > REOPEN_AFTER_MS + this.mySeat * 1500 && now - this.lastReopen > 5000) {
+      this.lastReopen = now;
+      client.sendEr(client.withBudget(client.resetIx(this.roomId)), { confirm: false }).catch(() => {});
+    }
+    // lights on: someone has to call finish — stagger by seat to avoid a stampede
+    if (r.status === ST_ENDED && this.endedSince && now - this.endedSince > 600 + this.mySeat * 700 && (now | 0) % 1500 < 110) {
+      const w = r.winner;
+      const payout = w !== NO_SEAT && r.isBot[w] === 0 ? r.payout[w] : null;
+      client.sendEr(client.withBudget(client.finishIx(this.roomId, payout)), { confirm: false }).catch(() => {});
+    }
+  }
+
+  // ------------------------------------------------------------ actions
+
+  private lastAutoStart = 0;
+  private lastRefillCheck = 0;
+
+  /** Staked rooms: the wallet funds the session key and buys a ticket in one base-layer tx. */
+  async buyTicket(wallet: any): Promise<void> {
+    const r = this.room ?? (await client.fetchRoom(this.roomId));
+    if (!r) throw new Error("Room not found");
+    const matchNo = r.matchNo + 1;
+    // this match's ticket may already exist (you stood up, or a start was called off)
+    const paid = await client.base.getAccountInfo(ticketPda(this.roomId, matchNo, client.publicKey));
+    if (paid) {
+      this.ticketMatch = matchNo;
+      return;
+    }
+    const { Transaction, SystemProgram } = await import("@solana/web3.js");
+    // An unused ticket at this stake (you left a lobby, or a night was called off) carries over:
+    // move it to this table's next night instead of paying again. Stakes are never refunded.
+    const spare = await reusableTicket(r.stake, this.roomId, matchNo);
+    if (spare) {
+      const [rent, minBalance, have] = await Promise.all([
+        client.base.getMinimumBalanceForRentExemption(TICKET_LEN),
+        client.base.getMinimumBalanceForRentExemption(0),
+        client.base.getBalance(client.publicKey),
+      ]);
+      // the new ticket's rent is paid before the old one's comes back: top up only if short
+      const short = Math.max(0, rent + minBalance + 20_000 - have);
+      const tx = new Transaction();
+      if (short) tx.add(SystemProgram.transfer({ fromPubkey: wallet.publicKey, toPubkey: client.publicKey, lamports: short }));
+      tx.add(client.reuseTicketIx(spare, this.roomId, matchNo));
+      tx.feePayer = short ? wallet.publicKey : client.publicKey;
+      tx.recentBlockhash = (await client.base.getLatestBlockhash()).blockhash;
+      tx.partialSign(client.keypair);
+      const signed = short ? await wallet.signTransaction(tx) : tx;
+      const sig = await client.base.sendRawTransaction(signed.serialize(), { skipPreflight: true });
+      const res = await client.base.confirmTransaction(sig, "confirmed");
+      if (res.value.err) throw new Error("Moving your ticket to this table failed on Solana. Nothing was charged. Try again.");
+      this.ticketMatch = matchNo;
+      return;
+    }
+    // The session key pays the stake and the ticket's rent. It also keeps a small float for the
+    // fees of refunds it sends later; Solana won't let it hold less than its rent minimum, so the
+    // float is that minimum plus fees, topped up only when short (not added again on every ticket).
+    const [rent, minBalance, have] = await Promise.all([
+      client.base.getMinimumBalanceForRentExemption(TICKET_LEN),
+      client.base.getMinimumBalanceForRentExemption(0),
+      client.base.getBalance(client.publicKey),
+    ]);
+    const float = minBalance + 50_000;
+    const lamports = Number(r.stake) + rent + Math.max(0, float - have);
+    const tx = new Transaction().add(
+      SystemProgram.transfer({ fromPubkey: wallet.publicKey, toPubkey: client.publicKey, lamports }),
+      client.buyTicketIx(this.roomId, matchNo, wallet.publicKey),
+    );
+    tx.feePayer = wallet.publicKey;
+    tx.recentBlockhash = (await client.base.getLatestBlockhash()).blockhash;
+    tx.partialSign(client.keypair);
+    const signed = await wallet.signTransaction(tx);
+    const sig = await client.base.sendRawTransaction(signed.serialize(), { skipPreflight: true });
+    // preflight is skipped, so a failure only shows here (the transfer and the ticket are one
+    // transaction: if it failed, nothing was paid)
+    const res = await client.base.confirmTransaction(sig, "confirmed");
+    if (res.value.err) throw new Error("Buying the ticket failed on Solana (nothing was paid). Check your wallet has enough SOL.");
+    this.ticketMatch = matchNo;
+    try {
+      localStorage.setItem(TICKETS_FLAG, "1"); // this browser holds tickets: refunds get collected later
+    } catch {
+      /* private mode: spent tickets are still tidied when you next take a staked seat */
+    }
+  }
+  ticketMatch = 0;
+
+  /** Hand back the rent of this browser's spent tickets (never the one just bought). */
+  async reclaimTickets(): Promise<void> {
+    await reclaimTickets(ticketPda(this.roomId, this.ticketMatch, client.publicKey), true);
+  }
+
+  async join(name: string, wallet: PublicKey | null, code = 0, preferSeat?: number) {
+    const r = this.room ?? (await client.fetchRoom(this.roomId));
+    if (!r) throw new Error("This room doesn't exist. Go back and pick another one.");
+    if (r.status !== ST_LOBBY) throw new Error("A night is already running in this room. Wait for it to end, or pick another room.");
+    const free = [0, 1, 2, 3, 4, 5, 6, 7].filter((i) => i < r.maxPlayers && r.players[i].toBase58() === DEFAULT_KEY && r.isBot[i] === 0);
+    if (!free.length) throw new Error("This room is full. Try another room.");
+    let lastErr: unknown = null;
+    const order = preferSeat !== undefined && free.includes(preferSeat) ? [preferSeat, ...free.filter((x) => x !== preferSeat)] : free;
+    for (const seat of order.slice(0, 3)) {
+      try {
+        const ticket = r.stake > 0n ? ticketPda(this.roomId, r.matchNo + 1, client.publicKey) : undefined;
