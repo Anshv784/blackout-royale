@@ -19,6 +19,13 @@ Up to 8 players drop into a dark map for five minutes. Every position, bullet an
 <img src="https://img.shields.io/badge/TypeScript-client-3178C6?style=flat-square&logo=typescript&logoColor=white&labelColor=2b2d35" alt="TypeScript">
 <img src="https://img.shields.io/badge/Android-Seeker%20%C2%B7%20MWA-3DDC84?style=flat-square&logo=android&logoColor=white&labelColor=2b2d35" alt="Android, Seeker, Mobile Wallet Adapter">
 <img src="https://img.shields.io/badge/Godot-4-478CBF?style=flat-square&logo=godotengine&logoColor=white&labelColor=2b2d35" alt="Godot 4">
+<img src="https://img.shields.io/badge/ElevenLabs-voice-000000?style=flat-square&labelColor=2b2d35" alt="Voice by ElevenLabs">
+
+<br>
+
+<img src="docs/assets/partners.png" alt="Dev3pack · Solana · MagicBlock · ElevenLabs" width="720">
+
+<sub>Built for the <a href="https://app.dev3pack.xyz/">Dev3pack University Hackathon</a> · on <a href="https://solana.com">Solana</a> · powered by <a href="https://www.magicblock.xyz/">MagicBlock</a> · voiced by <a href="https://elevenlabs.io">ElevenLabs</a></sub>
 
 </div>
 
@@ -61,6 +68,15 @@ There's no game server. The rules, the bots, the zone and the hit detection are 
 **Modes:** solo or duos, 2 to 8 seats, easy, medium or hard bots.
 
 Full rules: [docs/gameplay.md](docs/gameplay.md).
+
+## Voice by ElevenLabs
+
+Every voice in BLACKOUT was made with **[ElevenLabs](https://elevenlabs.io)**, in one narrator voice:
+
+- **The story intro**: 18 narrated lines that open the game (`app/public/story/`).
+- **The announcer**: during a night, the same voice calls out the big moments: *"First blood." "Three remain." "Two left. Only one walks out." "Blackout in ten seconds." "The zone is moving." "Final circle." "You are the kill leader. They are coming for you." "Last one standing."* (15 lines in `app/public/voice/`, played by `app/src/game/announcer.ts`; the Android app plays the same lines.)
+
+The announcer follows the master volume and mute.
 
 ## On your phone (Solana Mobile · Seeker)
 
@@ -164,4 +180,5 @@ BLACKOUT is built for the **[Dev3pack University Hackathon](https://app.dev3pack
 
 - [Solana](https://solana.com) and [Anchor](https://www.anchor-lang.com)
 - [MagicBlock](https://www.magicblock.xyz/): Ephemeral Rollups, TEE access control, VRF and cranks
+- [ElevenLabs](https://elevenlabs.io): the story narration and the in-game announcer
 - [React Three Fiber](https://r3f.docs.pmnd.rs), [three.js](https://threejs.org) and [Vite](https://vite.dev)

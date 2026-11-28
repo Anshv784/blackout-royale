@@ -36,6 +36,7 @@ flowchart LR
 - Staked tables (0.01 and 0.05 devnet SOL) through the phone wallet: winner takes the whole pot
 - Both maps (The Yard, The Meadow), all eight guns, gadgets, night modifiers
 - Operators, outfits, Gunsmith with 28 skins, emote wheel
+- The ElevenLabs announcer: first blood, final three, last two, zone moving, final circle, going down, the win
 - Results screen, leaderboard, VERIFY (re-derives the night from its seed)
 - Movable on-screen controls, settings for graphics, sound and controls
 

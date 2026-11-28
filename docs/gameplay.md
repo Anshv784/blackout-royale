@@ -37,6 +37,10 @@ Sneaking (`C`) and crawling (`Ctrl`) are silent. The crossbow makes no bang and 
 - **The zone** shrinks in stages. Outside it you take damage until you die.
 - **Idle rooms end themselves.** If no living human sends any input for 10 seconds, the night ends.
 
+## The announcer
+
+A narrator voice (made with ElevenLabs) calls out the night's big moments: first blood, final three, last two, the blackout, supply drops, the zone moving, the final circle, the kill leader, going down and getting back up, and the win. It follows the master volume and mute.
+
 ## Night modifiers
 
 The VRF seed picks one for each night. Nobody can choose it.
