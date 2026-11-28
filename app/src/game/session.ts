@@ -1,0 +1,696 @@
+// One live room: subscriptions, input sending, client prediction, interpolation,
+// and the "anyone can push the room forward" duties (tick/seed/finish fallbacks).
+import { setActiveMap } from "./maps";
+import { TOUCH } from "./device";
+import { ComputeBudgetProgram, PublicKey } from "@solana/web3.js";
+import { client } from "./identity";
+import { ticketPda, TICKET_LEN } from "../chain/client";
+import { SLOT_MS, NETWORK } from "../config";
+import { lobbyDeadline } from "../chain/layout";
+import { useStore } from "./store";
+import { getLook, lookBytes, useLook } from "./look";
+import {
+  decodeView,
+  NO_SEAT,
+  ST_COUNTDOWN,
+  ST_ENDED,
+  ST_LIVE,
+  ST_LOBBY,
+  ST_REVEALED,
+  ST_STARTING,
+  type Room,
+  type View,
+  type VisPlayer,
+  WEAPON_NAME,
+  FIRE_MODE,
+  NIGHT_MOD,
+  NIGHT_MOD_SUB,
+  DOWNED,
+} from "../chain/layout";
+import { inputVelocity, moveBody, moveStep, SPEED, UNIT, COUNTDOWN_TICKS, blackoutTick, BLACKOUT_TICKS } from "./sim";
+import { banner, feel } from "./feel";
+import { ClockKeeper } from "./clock";
+import { audio } from "./audio";
+import { controls } from "./controls";
+
+export interface Sample {
+  t: number; // local ms when received
+  tick: number;
+  x: number;
+  y: number;
+  aim: number;
+  hp: number;
+  weapon: number;
+  flags: number;
+}
+
+export interface Track {
+  seat: number;
+  samples: Sample[];
+  lastSeen: number; // local ms
+  visible: boolean;
+  /** what was drawn last frame, and the offset still being eased out after a correction */
+  shown?: { x: number; y: number; at: number; rx: number; ry: number; ox: number; oy: number };
+}
+
+export interface Fx {
+  id: number;
+  kind: "ping" | "shot" | "hit" | "flash" | "death" | "loot";
+  at: number;
+  x: number;
+  y: number;
+  angle?: number;
+  sub?: number;
+  dist?: number;
+}
+
+const DEFAULT_KEY = "11111111111111111111111111111111";
+let fxId = 0;
+
+const GADGET_TAG = 1 << 20;
+
+/** how long a finished night's replay holds the room before it reopens for the next night */
+export const REOPEN_AFTER_MS = 45_000;
+
+export class Session {
+  roomId: bigint;
+  room: Room | null = null;
+  view: View | null = null;
+  viewAt = 0;
+  mySeat: number | null = null;
+  tracks = new Map<number, Track>();
+  bullets: { x: number; y: number; vx: number; vy: number }[] = [];
+  /** gadgets in the air: kind 1 frag … 5 sensor, ttl = ticks of flight left (18 at the throw) */
+  nades: { x: number; y: number; vx: number; vy: number; kind: number; ttl: number }[] = [];
+  bulletsAt = 0;
+  fx: Fx[] = [];
+
+  // prediction
+  pred = { x: 0, y: 0 };
+  private predPrev = { x: 0, y: 0 };
+  predValid = false;
+  private predAcc = 0;
+  /** the server tick our predicted position corresponds to; it may only run a few ticks ahead of the
+   *  last server tick we've seen, so a slow network or a slow rollup can't make us drift and snap back */
+  private predTick = 0;
+  private serverTick = 0;
+  snaps = 0;
+  private hudAt = 0;
+  /** the move we predicted for each tick, to replay on top of each server state */
+  private hist = new Map<number, [number, number, number]>();
+  /** predicted stamina word (see sim.ts sprintStep) and whether you're sprinting right now */
+  predMoved = 0;
+  predSpeed = SPEED;
+  /** night events: where the supply drop is (from its pings) and the kill leader's direction */
+  drop: { x: number; y: number; at: number } | null = null;
+  /** smoke clouds you can see from afar (from smoke pings), keyed by rounded position */
+  smokes = new Map<string, { x: number; y: number; at: number }>();
+  /** crates that were emptied: drawn open on the ground for a while */
+  looted: { x: number; y: number; kind: number; at: number }[] = [];
+  /** death crates this night: solid on foot (a jump clears them), mirrored from the program */
+  crates: { x: number; y: number }[] = [];
+  /** explosions to draw */
+  booms: { x: number; y: number; at: number }[] = [];
+  private announcedMod = -1;
+  private wasDown = false;
+  bounty: { angle: number; dist: number; at: number; seat: number } | null = null;
+  private lastLeader = -1;
+  private streak = 0;
+  private lastKillAt = 0;
+  sprinting = false;
+  private lastFrame = performance.now();
+
+  // input
+  input = { dx: 0, dy: 0, aim: 0, buttons: 0 };
+  private sent = { dx: 999, dy: 999, aim: -1, buttons: -1 };
+  // starts from the clock (10 ms steps), so after a page reload mid-night our inputs are still
+  // newer than the last one the program saw, which it now requires
+  private seq = Math.floor((Date.now() - 1_790_000_000_000) / 10); // ~497 days of 10 ms steps from 2026-09
+  private lastSendAt = 0;
+  /** frames your movement waited for the server (a measure of how the link is coping) */
+  holds = 0;
+  /** the newest input the program has applied (echoed back in your view) */
+  private ackSeq = 0;
+  private sentAt = new Map<number, number>();
+  rtt = 150;
+
+  private pingHead = -1;
+  private lastSeenAt = new Map<number, number>();
+  private nearestHeard = { dist: 99, at: 0 };
+  private lastHitTick = 0;
+  private lastFeedHead = -1;
+  private lastRoomTick = 0;
+  private lastRoomTickAt = 0;
+  private startingSince = 0;
+  private endedSince = 0;
+  private revealedSince = 0;
+  /** seconds until this finished night's room reopens for the next one (null if it isn't waiting) */
+  reopenIn(): number | null {
+    if (this.room?.status !== ST_REVEALED || !this.revealedSince) return null;
+    return Math.max(0, Math.ceil((this.revealedSince + REOPEN_AFTER_MS - performance.now()) / 1000));
+  }
+  /** The night ended at its last tick (`lastTickSlot` keeps that slot until the room reopens): count
+   *  the reopen from then, not from when this tab first saw it, so leaving and coming back doesn't
+   *  restart the 45 s, and a room everyone left reopens as soon as someone looks. */
+  private async backdateReveal(endSlot: bigint) {
+    if (!endSlot) return;
+    const slot = await (await client.teeConn()).getSlot().catch(() => 0);
+    if (!slot || !this.revealedSince) return;
+    const ago = Math.min(Math.max(0, slot - Number(endSlot)) * SLOT_MS, REOPEN_AFTER_MS + 60_000);
+    this.revealedSince = Math.min(this.revealedSince, performance.now() - ago);
+  }
+  private lastReopen = 0;
+  private unsubs: (() => void)[] = [];
+  private timers: number[] = [];
+  private closed = false;
+  private tickTimes: number[] = [];
+  private txSent = 0;
+  private viewsRecv = 0;
+  revealLoaded = false;
+
+  constructor(roomId: bigint) {
+    this.roomId = roomId;
+  }
+
+  async start() {
+    const room = await client.fetchRoom(this.roomId);
+    if (room) this.onRoom(room);
+    // a look changed after sitting down (operator, outfit, gun skin) reaches the whole table
+    let lookTimer = 0;
+    this.unsubs.push(
+      useLook.subscribe(() => {
+        clearTimeout(lookTimer);
+        lookTimer = window.setTimeout(() => this.syncLook(0), 400);
+      }),
+    );
+    this.unsubs.push(await client.onRoom(this.roomId, (r) => this.onRoom(r)));
+    // websockets can stall; a slow poll keeps the lobby honest
+    this.timers.push(window.setInterval(() => this.poll(), 1000));
+    this.timers.push(window.setInterval(() => this.duties(), 100));
+    // the game clock: if MagicBlock's crank stops ticking, the players' browsers keep the night running
+    this.timers.push(window.setInterval(() => this.keepClock(), 50));
+    // websocket watchdog: if private view pushes stall mid-match, poll over HTTP and resubscribe
+    this.timers.push(window.setInterval(() => this.viewWatchdog(), 150));
+  }
+
+  stop() {
+    this.closed = true;
+    audio.setHeartbeat(0);
+    this.unsubs.forEach((u) => u());
+    this.unsubs = [];
+    this.viewSub?.();
+    this.viewSub = null;
+    this.timers.forEach((t) => clearInterval(t));
+  }
+
+  private async poll() {
+    if (this.closed) return;
+    // during a night the websocket brings the room every tick; skip the extra HTTP read
+    const st = this.room?.status;
+    if ((st === ST_LIVE || st === ST_COUNTDOWN) && performance.now() - this.lastRoomAt < 1500) return;
+    const r = await client.fetchRoom(this.roomId).catch(() => null);
+    if (r) this.onRoom(r);
+  }
+
+  private polling = false;
+  private lastResub = 0;
+
+  private lastRoomAt = 0;
+  private roomPolling = false;
+  private lastRoomResub = 0;
+
+  /** Room websocket watchdog: during a match the room should update every tick. */
+  private async roomWatchdog() {
+    const r = this.room;
+    if (!r || this.closed || this.roomPolling) return;
+    const live = r.status === ST_LIVE || r.status === ST_COUNTDOWN || r.status === ST_STARTING;
+    const now = performance.now();
+    if (!live || now - this.lastRoomAt < 1200) return;
+    this.roomPolling = true;
+    try {
+      const fresh = await client.fetchRoom(this.roomId).catch(() => null);
+      if (fresh) this.onRoom(fresh);
+      // only resubscribe when the socket looks dead, not just slow (resubscribing costs a round trip)
+      if (now - this.lastRoomAt > 4000 && now - this.lastRoomResub > 6000) {
+        this.lastRoomResub = now;
+        this.unsubs.forEach((u) => u());
+        this.unsubs = [await client.onRoom(this.roomId, (x) => this.onRoom(x))];
+      }
+    } finally {
+      this.roomPolling = false;
+    }
+  }
+
+  private async viewWatchdog() {
+    void this.roomWatchdog();
+    const r = this.room;
+    if (!r || this.mySeat === null || this.closed || this.polling) return;
+    if (r.status !== ST_LIVE && r.status !== ST_COUNTDOWN) return;
+    const now = performance.now();
+    // updates normally land every 50 ms: after 400 ms of silence also ask over HTTP (every 150 ms
+    // while it lasts), whichever path answers first wins
+    if (now - this.viewAt < 400) return;
+    this.polling = true;
+    try {
+      const v = await client.fetchView(this.roomId, this.mySeat).catch(() => null);
+      if (v) this.onView(v);
+      if (now - this.viewAt > 2500 && now - this.lastResub > 5000) {
+        this.lastResub = now;
+        const seat = this.mySeat;
+        this.viewSubSeat = -2; // force a fresh subscription
+        await this.ensureViewSub(seat);
+      }
+    } finally {
+      this.polling = false;
+    }
+  }
+
+  private viewSub: (() => void) | null = null;
+  private viewSubSeat = -1;
+
+  private async ensureViewSub(seat: number | null) {
+    if (seat === this.viewSubSeat) return;
+    this.viewSub?.();
+    this.viewSub = null;
+    this.viewSubSeat = seat ?? -1;
+    if (seat === null) return;
+    this.viewSub = await client.onView(this.roomId, seat, (d) => this.onView(decodeView(d)));
+    const v = await client.fetchView(this.roomId, seat).catch(() => null);
+    if (v) this.onView(v);
+  }
+
+  private onRoom(r: Room) {
+    const prev = this.room;
+    if (!prev || r.tick !== prev.tick || r.status !== prev.status) this.lastRoomAt = performance.now();
+    this.room = r;
+    setActiveMap(r.map);
+    const me = client.publicKey;
+    const seat = r.players.findIndex((p, i) => r.isBot[i] === 0 && p.equals(me));
+    this.mySeat = seat >= 0 ? seat : null;
+    void this.ensureViewSub(this.mySeat);
+
+    if (r.tick !== this.lastRoomTick) {
+      this.lastRoomTick = r.tick;
+      this.lastRoomTickAt = performance.now();
+      this.tickTimes.push(performance.now());
+      if (this.tickTimes.length > 40) this.tickTimes.shift();
+    }
+    // kill feed → toasts + sounds
+    if (this.lastFeedHead >= 0 && r.feedHead > this.lastFeedHead && r.status >= ST_LIVE) {
+      for (let h = this.lastFeedHead; h < r.feedHead; h++) {
+        const e = r.feed[h % 16];
+        const killer = e.killer === NO_SEAT ? "THE DARK" : r.names[e.killer] || `#${e.killer}`;
+        const victim = r.names[e.victim] || `#${e.victim}`;
+        const mine = e.killer === this.mySeat || e.victim === this.mySeat;
+        useStore.getState().toast(`${killer} ✕ ${victim}`, mine);
+        // a death you were watching: burst where they fell
+        const tr = this.tracks.get(e.victim);
+        const last = tr?.samples[tr.samples.length - 1];
+        if (tr && last && performance.now() - tr.lastSeen < 800) {
+          this.addFx({ kind: "death", x: last.x, y: last.y, sub: e.victim });
+          this.crates.push({ x: last.x, y: last.y });
+        }
+        if (h === 0 && e.killer !== NO_SEAT) banner("FIRST BLOOD", "kill", `${killer} ✕ ${victim}`);
+        if (e.killer === this.mySeat && e.victim !== this.mySeat) {
+          const now = performance.now();
+          this.streak = now - this.lastKillAt < 12000 ? this.streak + 1 : 1;
+          this.lastKillAt = now;
+          feel.killAt = now;
+          audio.kill();
+          if (this.streak > 1) audio.streak(this.streak);
+          const title = ["", "", "DOUBLE KILL", "TRIPLE KILL", "RAMPAGE", "UNSTOPPABLE"][Math.min(this.streak, 5)];
+          const gun = WEAPON_NAME[e.weapon] ?? "";
+          const total = r.kills[this.mySeat] ?? this.streak;
+          banner(title || `YOU KILLED ${victim}`, "kill", `${title ? `${victim} · ` : ""}with ${gun} · ${total} ${total === 1 ? "kill" : "kills"}`);
+        }
+      }
+    }
+    this.lastFeedHead = r.feedHead;
+    // match beats everyone feels
+    if (prev && r.status === ST_LIVE && prev.status === ST_LIVE) {
+      const t0 = Math.max(0, prev.tick - COUNTDOWN_TICKS);
+      const t1 = Math.max(0, r.tick - COUNTDOWN_TICKS);
+      const bo = blackoutTick(r.matchLen);
+      const crossed = (at: number) => t0 < at && t1 >= at;
+      if (this.announcedMod !== r.matchNo && t1 >= 20 && r.nightMod > 0) {
+        this.announcedMod = r.matchNo;
+        banner(NIGHT_MOD[r.nightMod], "event", NIGHT_MOD_SUB[r.nightMod]);
+      }
+      if (crossed(bo - 200)) banner("BLACKOUT IN 10s", "danger", "every flashlight in the Yard is about to die");
+      if (crossed(bo)) {
+        banner("BLACKOUT", "danger", "no lights for 10 seconds · hunt by sound");
+        audio.powerDown(true);
+      }
+      if (crossed(bo + BLACKOUT_TICKS)) {
+        banner("LIGHTS BACK", "event");
+        audio.powerDown(false);
+      }
+      // kill leader (kills are public): announce when it changes
+      let lead = -1;
+      let best = 1;
+      r.kills.forEach((k, i) => {
+        if (r.alive[i] === 1 && k > best) {
+          best = k;
+          lead = i;
+        }
+      });
+      if (lead !== this.lastLeader) {
+        this.lastLeader = lead;
+        if (lead >= 0)
+          lead === this.mySeat
+            ? banner("YOU ARE THE KILL LEADER", "kill", "everyone can hear where you are · +25 HP per kill")
+            : banner(`KILL LEADER: ${r.names[lead]}`, "event", `${best} kills · the bounty ping shows where`);
+      }
+      if (r.zonePhase > prev.zonePhase) banner(r.zonePhase >= 3 ? "FINAL CIRCLE" : "THE ZONE IS MOVING", "danger", "get inside the dashed ring");
+      if (prev.aliveCount > 3 && r.aliveCount === 3) banner("FINAL THREE", "event");
+      else if (prev.aliveCount > 2 && r.aliveCount === 2) banner("LAST TWO STANDING", "event", "one of you walks out");
+    }
+    // a guest asked the host (me) to start: show it, once per ask
+    if (prev && r.status === ST_LOBBY && r.stake === 0n && r.startSlot !== 0n && r.startSlot !== prev.startSlot && r.host.equals(client.publicKey)) {
+      const name = r.names[Number(r.lastTickSlot)] || "A player";
+      const st = useStore.getState();
+      if (!st.startAsk || Date.now() - st.startAsk.at > 5000) {
+        st.set({ startAsk: { name, at: Date.now() } });
+        st.toast(`${name} is ready: start the night when you are`);
+        audio.countdown();
+      }
+    }
+    if (prev && prev.status !== r.status) {
+      if (r.status === ST_STARTING || r.status === ST_COUNTDOWN) {
+        this.crates = [];
+        // new match: forget the previous one's view, hits and pings
+        if (r.status === ST_STARTING) {
+          this.view = null;
+          this.looted = [];
+          this.lastHitTick = 0;
+          useStore.getState().set({ view: null });
+        }
+        this.predValid = false;
+        this.tracks.clear();
+        this.revealLoaded = false;
+        useStore.getState().set({ reveal: null });
+        if (r.status === ST_COUNTDOWN) audio.countdown();
+      }
+      if (r.status === ST_LIVE) {
+        audio.go();
+        // anonymous play counter (worker/index.ts /api/seen): this browser's random session key,
+        // hashed by the worker; no wallet, no name. Counts unique and returning players.
+        if (this.mySeat !== null)
+          fetch("/api/seen", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ key: client.publicKey.toBase58(), net: NETWORK }), keepalive: true }).catch(() => {});
+      }
+      if (r.status === ST_ENDED) audio.end();
+      if (r.status === ST_STARTING) this.startingSince = performance.now();
+    }
+    if (r.status === ST_STARTING && !this.startingSince) this.startingSince = performance.now();
+    if (r.status !== ST_STARTING) this.startingSince = 0;
+    if (r.status === ST_ENDED && !this.endedSince) this.endedSince = performance.now();
+    if (r.status !== ST_ENDED) this.endedSince = 0;
+    if (r.status === ST_REVEALED && !this.revealedSince) {
+      this.revealedSince = performance.now();
+      void this.backdateReveal(r.lastTickSlot);
+    }
+    if (r.status !== ST_REVEALED) this.revealedSince = 0;
+    if (r.status === ST_REVEALED && !this.revealLoaded) void this.loadReveal();
+    // ticks advanced over wall time, over a few seconds (arrival bursts don't inflate it)
+    const now = performance.now();
+    // over 5 s, so a burst of delayed updates arriving together doesn't read as a speed-up;
+    // a new night (tick goes back) starts the measurement over
+    if (this.tickLog.length && r.tick < this.tickLog[this.tickLog.length - 1][1]) this.tickLog = [];
+    this.tickLog.push([now, r.tick]);
+    while (this.tickLog.length > 2 && now - this.tickLog[0][0] > 5000) this.tickLog.shift();
+    const [t0, k0] = this.tickLog[0];
+    // the crank runs at 20 Hz; a reading above that is only arrival jitter
+    const tps = now - t0 > 2000 ? Math.min(20, ((r.tick - k0) * 1000) / (now - t0)) : 0;
+    useStore.getState().set({
+      room: r,
+      mySeat: this.mySeat,
+      stats: { ...useStore.getState().stats, tick: r.tick, tps: Math.round(tps * 10) / 10, rtt: Math.round(this.rtt), txSent: this.txSent, viewsRecv: this.viewsRecv },
+    });
+  }
+
+  async loadReveal() {
+    this.revealLoaded = true;
+    for (let i = 0; i < 6; i++) {
+      const [world, rec] = await Promise.all([client.fetchWorld(this.roomId).catch(() => null), client.fetchRecording(this.roomId).catch(() => null)]);
+      if (world && rec) {
+        // the finished night's room and seat travel with it: the results screen keeps showing this
+        // night after the room reopens, even if it's mounted again (a reload of the page component)
+        useStore.getState().set({ reveal: { world, rec, room: this.room ?? undefined, seat: this.mySeat } });
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 800));
+    }
+    this.revealLoaded = false;
+  }
+
+  /** local time a server tick happened, from the steadiest (earliest) arrivals seen */
+  private clockOff: number | null = null;
+  private lateness: number[] = [];
+  /** how far behind "now" other players are drawn: the network's jitter, plus a margin */
+  interpDelay = 110;
+  private tickLog: [number, number][] = [];
+  /** your own shots, drawn the moment you fire instead of a round trip later */
+  localShots: { x: number; y: number; vx: number; vy: number; born: number; ttl: number; h: number; dead?: boolean }[] = [];
+  fireLocal(weapon: number, x: number, y: number, aim: number, crouch = false) {
+    const SPEED = [280, 300, 260, 340, 460]; // units per tick (mirror of WEAPONS)
+    const TTL = [16, 14, 8, 20, 26];
+    const pellets = weapon === 2 ? 5 : 1;
+    const a0 = (aim / 65536) * Math.PI * 2;
+    const now = performance.now();
+    for (let i = 0; i < pellets; i++) {
+      const a = a0 + (pellets > 1 ? ((i - 2) / 2) * 0.12 : 0);
+      const c = Math.cos(a);
+      const s = Math.sin(a);
+      // starts at the barrel tip, not the body
+      const f = ([0.4, 0.58, 0.78, 0.72, 1.02][weapon] ?? 0.6) * 256;
+      this.localShots.push({ x: x + c * f, y: y + s * f, vx: c * SPEED[weapon], vy: s * SPEED[weapon], born: now, ttl: TTL[weapon] ?? 16, h: crouch ? 0.74 : 1.0 });
+    }
+    if (this.localShots.length > 40) this.localShots.splice(0, this.localShots.length - 40);
+  }
+  /** a bullet from the server that is one you already drew locally */
+  private isMine(b: { x: number; y: number; vx: number; vy: number }) {
+    const now = performance.now();
+    const window = Math.max(600, this.rtt * 2 + 300);
+    for (const s of this.localShots) {
+      if (now - s.born > window + s.ttl * 50) continue;
+      const sp = Math.hypot(s.vx, s.vy);
+      const bs = Math.hypot(b.vx, b.vy);
+      if (bs < 1) continue;
+      // same direction, and on the same line
+      if ((s.vx * b.vx + s.vy * b.vy) / (sp * bs) < 0.97) continue;
+      const ox = b.x - s.x;
+      const oy = b.y - s.y;
+      const along = (ox * s.vx + oy * s.vy) / sp;
+      const off = Math.abs(ox * s.vy - oy * s.vx) / sp;
+      if (along > -200 && off < 160) return true;
+    }
+    return false;
+  }
+  private gaps: [number, number][] = [];
+  /** worst gap between private-view updates in the last 4 s (ms) */
+  get worstGap() {
+    return this.gaps.reduce((m, g) => Math.max(m, g[1]), 0);
+  }
+  /** how long since the last update arrived (ms) */
+  get stalledFor() {
+    return this.viewAt ? performance.now() - this.viewAt : 0;
+  }
+  private tickTime(tick: number) {
+    return tick * 50 + (this.clockOff ?? 0);
+  }
+  private trackClock(tick: number, now: number) {
+    const off = now - tick * 50;
+    if (this.clockOff === null || off < this.clockOff || off - this.clockOff > 3000) this.clockOff = off;
+    else this.clockOff += (off - this.clockOff) * 0.01; // follow slow drift
+    this.lateness.push(off - this.clockOff);
+    if (this.lateness.length > 60) this.lateness.shift();
+    // cover ~90% of late arrivals: steady wifi ≈ 100 ms, a bumpy hotspot ≈ 250-400 ms
+    const sorted = [...this.lateness].sort((a, b) => a - b);
+    const p90 = sorted[Math.floor(sorted.length * 0.9)] ?? 0;
+    const want = Math.max(90, Math.min(400, p90 + 70));
+    this.interpDelay += (want - this.interpDelay) * 0.05;
+  }
+
+  private onView(v: View) {
+    const now = performance.now();
+    if (v.status === ST_LIVE || v.status === ST_COUNTDOWN) this.trackClock(v.tick, now);
+    // ignore reordered updates, but a big jump back means a new match on a reused seat
+    if (this.view && v.tick < this.view.tick && this.view.tick - v.tick < 100) return;
+    const prev = this.view;
+    // the longest wait between updates over the last few seconds: the network's hiccups
+    if (this.viewAt) {
+      this.gaps.push([now, now - this.viewAt]);
+      while (this.gaps.length && now - this.gaps[0][0] > 4000) this.gaps.shift();
+    }
+    this.view = v;
+    this.viewAt = now;
+    this.viewsRecv++;
+    // rtt from input echo
+    if (v.me.inSeq > this.ackSeq) this.ackSeq = v.me.inSeq;
+    const sentAt = this.sentAt.get(v.me.inSeq);
+    if (sentAt) {
+      const sample = now - sentAt;
+      this.rtt = this.rtt * 0.8 + sample * 0.2;
+      this.sentAt.delete(v.me.inSeq);
+    }
+    // prediction reconcile
+    if (v.me.alive && (v.status === ST_LIVE || v.status === ST_COUNTDOWN)) {
+      if (!this.predValid) {
+        // the camera's start view is set by the scene (behind your back, facing open ground)
+        this.input.aim = v.me.aim;
+        this.hist.clear(); // tick numbers restart each night: old moves must never replay
+        this.pred = { x: v.me.x, y: v.me.y };
+        this.predPrev = { ...this.pred };
+        this.predMoved = v.me.moved;
+        this.predValid = true;
+        this.predTick = this.serverTick = v.tick;
+      } else {
+        this.serverTick = Math.max(this.serverTick, v.tick);
+        if (this.predTick < v.tick) this.predTick = v.tick; // we paused (tab hidden, hitch): catch up
+        // how far ahead of this server state our prediction really is
+        const lagTicks = Math.max(0, Math.min(12, this.predTick - v.tick));
+        // stamina follows the chain (it only gates sprint, so a little lag is harmless)
+        // fatigue / winded follow the chain; crouch, jump and sprint bits stay local
+        this.predMoved = (v.me.moved & 0xff04) | (this.predMoved & 0xfb);
+        // where we should be: the server's position, plus the moves we've made since that tick
+        const base = { x: v.me.x, y: v.me.y };
+        if (v.status === ST_LIVE)
+          for (let t = v.tick + 1; t <= v.tick + lagTicks; t++) {
+            const h = this.hist.get(t);
+            if (h) moveBody(base, h[0], h[1], h[2] ? [] : this.crates);
+          }
+        for (const t of this.hist.keys()) if (t <= v.tick) this.hist.delete(t);
+        const tx = base.x;
+        const ty = base.y;
+        const ex = tx - this.pred.x;
+        const ey = ty - this.pred.y;
+        const e2 = ex * ex + ey * ey;
+        // trust your own prediction; only nudge when we've clearly drifted, snap if way off
+        if (e2 > (3 * UNIT) ** 2) {
+          this.pred = { x: tx, y: ty };
+          this.predPrev = { ...this.pred };
+          this.snaps++;
+        } else if (e2 > (0.3 * UNIT) ** 2) {
+          // shift both ends of the interpolation so the correction never pops
+          const cx = ex * 0.12;
+          const cy = ey * 0.12;
+          this.pred.x += cx;
+          this.pred.y += cy;
+          this.predPrev.x += cx;
+          this.predPrev.y += cy;
+        }
+      }
+    }
+    // other players
+    const seen = new Set<number>();
+    for (const p of v.players) {
+      seen.add(p.seat);
+      this.pushSample(p, v.tick, now);
+      if (p.flags & 4) this.addFx({ kind: "shot", x: p.x, y: p.y, angle: p.aim, sub: p.seat });
+    }
+    for (const [seat, tr] of this.tracks) if (!seen.has(seat)) tr.visible = false;
+    // duos: you went down / got picked up; your partner went down
+    const down = v.me.alive === DOWNED;
+    if (down && !this.wasDown) banner("YOU'RE DOWN", "danger", "crawl to cover · your partner can pick you up");
+    if (!down && this.wasDown && v.me.alive === 1) banner("BACK ON YOUR FEET", "event");
+    this.wasDown = down;
+    for (const p of v.players) {
+      if (p.flags & 32 && p.flags & 16) {
+        const was = prev?.players.find((q) => q.seat === p.seat);
+        if (!was || !(was.flags & 16)) banner("PARTNER DOWN", "danger", "stand over them for 3 seconds to revive");
+      }
+    }
+    if (prev && v.inv.nvg > prev.inv.nvg + 20) audio.nvgOn();
+    // stinger: someone steps into your light who you haven't seen for a while
+    for (const p of v.players) {
+      const last = this.lastSeenAt.get(p.seat) ?? 0;
+      if (now - last > 4000 && !(p.flags & 2)) audio.stinger();
+      this.lastSeenAt.set(p.seat, now);
+    }
+    // the program tags a gadget in flight with 2^20 multiples in vx (kind) and vy (ticks left)
+    this.bullets = [];
+    this.nades = [];
+    for (const b of v.bullets) {
+      const kind = Math.round(b.vx / GADGET_TAG);
+      if (kind > 0) {
+        const ttl = Math.round(b.vy / GADGET_TAG);
+        this.nades.push({ x: b.x, y: b.y, vx: b.vx - kind * GADGET_TAG, vy: b.vy - ttl * GADGET_TAG, kind, ttl });
+      } else if (!this.isMine(b)) this.bullets.push(b);
+    }
+    this.bulletsAt = now;
+    // pings (sounds you can't see)
+    if (this.pingHead < 0) this.pingHead = v.pingHead;
+    for (let h = this.pingHead; h < v.pingHead; h++) {
+      const p = v.pings[h % 12];
+      if (!p || v.tick - p.tick > 40) continue;
+      if (p.kind === 5) {
+        // supply drop: we know its bearing and distance, so we know where it is
+        const a = (p.angle / 65536) * Math.PI * 2;
+        const fresh = !this.drop || now - this.drop.at > 6000;
+        this.drop = { x: v.me.x + Math.cos(a) * p.dist * UNIT, y: v.me.y + Math.sin(a) * p.dist * UNIT, at: now };
+        if (fresh) {
+          audio.airdrop();
+          banner("SUPPLY DROP", "danger", `Talon · full vest · full health · ${p.dist}m away, follow the red smoke`);
+        }
+        continue;
+      }
+      if (p.kind === 7 || p.kind === 9) {
+        const a = (p.angle / 65536) * Math.PI * 2;
+        const x = v.me.x + Math.cos(a) * p.dist * UNIT;
+        const y = v.me.y + Math.sin(a) * p.dist * UNIT;
+        if (p.kind === 7) {
+          const key = `${Math.round(x / 512)}:${Math.round(y / 512)}`;
+          if (!this.smokes.has(key)) audio.smoke();
+          this.smokes.set(key, { x, y, at: now });
+        } else {
+          this.booms.push({ x, y, at: now });
+          if (this.booms.length > 8) this.booms.shift();
+          audio.explosion(p.dist, v.inv.blind > 0);
+          if (p.dist < 8) feel.shake = Math.min(1.6, feel.shake + (8 - p.dist) / 6);
+        }
+        continue;
+      }
+      if (p.kind === 8) {
+        // your motion sensor tripped
+        this.addFx({ kind: "ping", x: v.me.x, y: v.me.y, angle: p.angle, sub: 8, dist: p.dist });
+        audio.sensor();
+        continue;
+      }
+      if (p.kind === 6) {
+        this.bounty = { angle: p.angle, dist: p.dist, at: now, seat: this.lastLeader };
+        this.addFx({ kind: "ping", x: v.me.x, y: v.me.y, angle: p.angle, sub: 6, dist: p.dist });
+        continue;
+      }
+      this.addFx({ kind: "ping", x: v.me.x, y: v.me.y, angle: p.angle, sub: p.kind, dist: p.dist });
+      audio.ping(p.kind, p.angle, p.dist, this.input.aim);
+      if (p.kind === 1 || p.kind === 2) this.nearestHeard = { dist: Math.min(p.dist, now - this.nearestHeard.at < 1500 ? this.nearestHeard.dist : 99), at: now };
+    }
+    // heartbeat: low health, enemies you can hear closing in, or one in your light
+    if (v.status === ST_LIVE && v.me.alive) {
+      const hpDanger = v.me.hp < 40 ? (40 - v.me.hp) / 40 : 0;
+      const heard = now - this.nearestHeard.at < 2500 ? Math.max(0, 1 - this.nearestHeard.dist / 9) : 0;
+      const seenDanger = v.players.length ? 0.55 : 0;
+      audio.setHeartbeat(Math.max(hpDanger, heard, seenDanger));
+    } else audio.setHeartbeat(0);
+    this.pingHead = v.pingHead;
+    // got hit
+    if (v.me.hitTick && v.me.hitTick !== this.lastHitTick) {
+      if (this.lastHitTick !== 0 || (prev && prev.me.hp > v.me.hp)) {
+        this.addFx({ kind: "hit", x: v.me.x, y: v.me.y, angle: v.me.hitAngle });
+        audio.hurt();
+      }
+      this.lastHitTick = v.me.hitTick;
+    }
+    if (prev && prev.me.alive && !v.me.alive) {
+      this.addFx({ kind: "death", x: v.me.x, y: v.me.y });
+      audio.death();
+    }
+    if (prev && v.me.flare > prev.me.flare + 50) audio.flare();
+    // loot that vanished: next to you, you took it (the program picks up within 0.7 tiles);
+    // anywhere else, someone did. Either way the empty crate stays open on the ground a while.
+    let took = 0;
+    if (prev && v.status === ST_LIVE && prev.status === ST_LIVE)
+      for (const l of prev.loot) {
+        if (v.loot.some((x) => x.id === l.id && x.kind === l.kind)) continue;
+        const mine = Math.hypot(l.x - v.me.x, l.y - v.me.y) < 320 && v.me.alive === 1;
+        this.looted.push({ x: l.x, y: l.y, kind: l.kind, at: now });
