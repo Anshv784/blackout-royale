@@ -254,3 +254,141 @@ export function Home() {
             )}
             <div className="gate-alt">
               <button className="alt-tile" onClick={() => guard(null, () => requireWallet(() => create(false)))} disabled={!!busy}>
+                <TileIcon name="room" />
+                <b>{busy === "create" ? "OPENING…" : "CREATE ROOM"}</b>
+                <span>public · you host</span>
+              </button>
+              <button className="alt-tile" onClick={() => guard(null, () => requireWallet(() => create(true)))} disabled={!!busy}>
+                <TileIcon name="friends" />
+                <b>{busy === "friends" ? "OPENING…" : "WITH FRIENDS"}</b>
+                <span>private · share a code</span>
+              </button>
+              <button className="alt-tile gold" onClick={() => setStakePick(true)}>
+                <TileIcon name="stake" />
+                <b>STAKED NIGHT</b>
+                <span>{stakeLabel(rooms)} · winner takes all</span>
+              </button>
+            </div>
+            <form
+              className="code-bar"
+              onSubmit={(e) => {
+                e.preventDefault();
+                joinCode();
+              }}
+            >
+              <span className="cb-label">GOT A CODE?</span>
+              <input aria-label="Room code" placeholder="ABC-123" maxLength={7} value={code} onChange={(e) => setCode(e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, ""))} />
+              <button type="submit" disabled={!!busy || code.replace("-", "").length !== 6}>
+                {busy === "code" ? "FINDING…" : "JOIN"} <span aria-hidden>→</span>
+              </button>
+            </form>
+            <div className="home-badges">
+              <a className="partner-badge dev3" href="https://app.dev3pack.xyz/" target="_blank" rel="noreferrer">
+                <span aria-hidden>◆</span> Built for <b>Dev3pack University Hackathon</b> <i aria-hidden>↗</i>
+              </a>
+              <a className="partner-badge mb" href="https://www.magicblock.xyz/" target="_blank" rel="noreferrer">
+                <span aria-hidden>⚡</span> Powered by <b>MagicBlock</b> <i aria-hidden>↗</i>
+              </a>
+            </div>
+          </div>
+        </section>
+
+        <div className="hero-stage" aria-hidden>
+          <Suspense fallback={null}>
+            <HeroSoldier />
+          </Suspense>
+          <div className="hero-plate">
+            <span>OPERATOR</span>
+            <b>{myName || "SURVIVOR"}</b>
+          </div>
+        </div>
+        <aside className="gate-side">
+          <div className="side-card rooms-card">
+            <label>OPEN ROOMS · JOIN SOMEONE</label>
+            {openRooms.length === 0 && <div className="side-empty">No one is waiting right now. Create a room — friends can join from your link.</div>}
+            {openRooms.map(([id, r]) => (
+              <button key={id} className="room-row" onClick={() => guard(Number(id), () => requireWallet(() => go(`/r/${id}`)))}>
+                <span className="pulse st-0" />
+                <span className="rr-name">{r.names[r.players.findIndex((p) => p.equals(r.host))] || "Someone"}'s room</span>
+                <span className="rr-seats">
+                  {Array.from({ length: r.maxPlayers }, (_, i) => (
+                    <i key={i} className={r.players[i].toBase58() !== EMPTY ? "on" : ""} />
+                  ))}
+                </span>
+                <span className="rr-st">
+                  {liveHumans(r, slot)}/{r.maxPlayers} · join
+                </span>
+              </button>
+            ))}
+            {liveMatches.length > 0 && (
+              <div className="side-live">
+                <span className="pulse st-3" /> {liveMatches.length} {liveMatches.length === 1 ? "night" : "nights"} in progress ·{" "}
+                {liveMatches.reduce((n, [, r]) => n + r.aliveCount, 0)} alive in the dark
+              </div>
+            )}
+          </div>
+          {board.length > 0 && (
+            <div className="side-card">
+              <label>TOP STAKED WINNERS</label>
+              {board.map((e, i) => (
+                <div key={e.key.toBase58()} className="lb-row">
+                  <span className="lb-rank">{["I", "II", "III"][i]}</span>
+                  <code>{e.name || `${e.key.toBase58().slice(0, 4)}…${e.key.toBase58().slice(-4)}`}</code>
+                  <span>
+                    {e.wins}W · {(Number(e.earned) / 1e9).toFixed(2)} SOL
+                  </span>
+                </div>
+              ))}
+              <a className="side-link" onClick={() => go("/board")}>
+                full leaderboard →
+              </a>
+            </div>
+          )}
+        </aside>
+      </main>
+      <footer className="gate-bar">
+        {[
+          ["lock", "Sealed positions", "only your view leaves the TEE"],
+          ["bolt", "20 ticks a second", "on-chain, no game server"],
+          ["dice", "VRF loot & zone", "nobody can rig the night"],
+          ["eye", "Lights-on replay", "every move revealed after"],
+        ].map(([icon, b, t]) => (
+          <div key={icon} className="gb-item">
+            <BarIcon name={icon} />
+            <div>
+              <b>{b}</b>
+              <span>{t}</span>
+            </div>
+          </div>
+        ))}
+        <div className="gb-live">
+          <span className={`pulse ${live > 0 ? "st-3" : "st-0"}`} />
+          <div>
+            <b>{live > 0 ? `${live} ${live === 1 ? "night" : "nights"} live` : openRooms.length ? `${openRooms.length} ${openRooms.length === 1 ? "room" : "rooms"} filling` : "The Yard is quiet"}</b>
+            <span>{live > 0 ? `${players} ${players === 1 ? "player" : "players"} in the dark` : openRooms.length ? "players waiting in the lobby" : "be the first in tonight"}</span>
+          </div>
+        </div>
+      </footer>
+      {stakePick && (
+        <StakeChoice
+          rooms={rooms}
+          onClose={() => setStakePick(false)}
+          reserved={reserved}
+          onPick={(id) => {
+            setStakePick(false);
+            guard(id, () =>
+              requireRealWallet(async () => {
+                // a friends game: this table is yours and your friends' (they join with the code)
+                const r = await reserveTable(id).catch(() => null);
+                if (r === "busy") toast("Another group is using that table. Try the other one, or in a few minutes.");
+                else if (!r) toast("Couldn't start a friends game. Try again.");
+                else go(`/r/${id}?fc=${codeToText(r.code).replace("-", "")}`);
+              }),
+            );
+          }}
+        />
+      )}
+      {blocked && mine !== null && rooms[mine] && <AlreadyInRoom id={mine} room={rooms[mine]!} onClose={() => setBlocked(false)} onLeft={() => toast(`Left room ${mine}`)} />}
+    </div>
+  );
+}
