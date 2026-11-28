@@ -859,3 +859,576 @@ function CameraRig({ session }: { session: Session }) {
         const sy = ty - dir.y * t;
         const sz = tz - dir.z * t;
         if (sy < 2.0 && isWall(Math.floor(sx), Math.floor(sz))) {
+          d = Math.max(0.3, t - 0.25); // close enough to stay out of the wall, even with your back to it
+          break;
+        }
+      }
+      // in at once (never inside a wall), back out smoothly (no flicker walking past crates and doors)
+      if (camDist.current < 0 || d < camDist.current) camDist.current = d;
+      else camDist.current += (d - camDist.current) * (1 - Math.pow(0.002, dt));
+      d = camDist.current;
+      // squeezed against a wall: rise a little so you still look over your shoulder, not into your back
+      const squeeze = Math.max(0, 1 - d / Math.max(1, controls.chaseDist * 0.62));
+      wantPos.set(tx - dir.x * d, Math.max(0.45, ty - dir.y * d) + squeeze * 0.55, tz - dir.z * d);
+      wantLook.set(tx + dir.x * 12, ty + dir.y * 12, tz + dir.z * 12);
+      // rigid: the camera is on your shoulder, it doesn't float behind
+      pos.current.copy(wantPos);
+      look.current.copy(wantLook);
+    } else {
+      const tx = p ? p.x / 256 : MAP_W / 2;
+      const tz = p ? p.y / 256 : MAP_W / 2;
+      const height = playing ? controls.topZoom : 30;
+      const back = playing ? controls.topZoom * 0.38 : 14;
+      camDist.current = -1;
+      wantLook.set(tx, 0, tz);
+      wantPos.set(tx, height, tz + back);
+      const k = 1 - Math.pow(0.00002, dt);
+      pos.current.lerp(wantPos, k);
+      look.current.lerp(wantLook, k);
+    }
+    camera.position.copy(pos.current);
+    camera.lookAt(look.current);
+    occlusion.active = !!playing && controls.view === "chase";
+    if (p) {
+      occlusion.cam.copy(camera.position);
+      occlusion.target.set(p.x / 256, 0.9, p.y / 256);
+    }
+    // feel: sprint widens the view and bobs it, your shots kick it back, hits shake it
+    const cam = camera as THREE.PerspectiveCamera;
+    const t = performance.now() / 1000;
+    const sprinting = !!playing && session.sprinting;
+    controls.adsK += (((controls.ads || controls.keys.has("z")) && playing && controls.view === "chase" ? 1 : 0) - controls.adsK) * (1 - Math.pow(0.00005, dt));
+    const zoom = 1 - controls.adsK * (session.view?.me.weapon === 4 ? 0.55 : 0.2);
+    const fovWant = prefs.fov * zoom + (sprinting && controls.adsK < 0.2 ? 8 : 0);
+    if (Math.abs(cam.fov - fovWant) > 0.05) {
+      cam.fov += (fovWant - cam.fov) * (1 - Math.pow(0.0005, dt));
+      cam.updateProjectionMatrix();
+    }
+    if (sprinting) camera.position.y += Math.sin(t * 15) * 0.045;
+    const decay = Math.pow(0.0008, dt);
+    if (feel.recoil > 0.001) {
+      camera.translateZ(feel.recoil * 0.18);
+      camera.rotateX(feel.recoil * 0.012);
+      feel.recoil *= decay;
+    }
+    if (feel.shake > 0.001) {
+      const s = prefs.shake ? feel.shake * 0.11 : 0;
+      camera.position.x += (Math.random() - 0.5) * s;
+      camera.position.y += (Math.random() - 0.5) * s;
+      camera.rotateZ((Math.random() - 0.5) * s * 0.15);
+      feel.shake *= Math.pow(0.002, dt);
+    }
+    // shooter view: put the crosshair where your bullets actually go (6 tiles out, gun height)
+    if (playing && controls.view === "chase") {
+      controls.cursorX = window.innerWidth / 2;
+      controls.cursorY = window.innerHeight / 2;
+    }
+  });
+  return null;
+}
+
+/** Mouse/keyboard → session input. Touch joysticks write into `controls` directly. */
+/** Laser from the muzzle along your aim to the first wall; red when an enemy is on it. */
+function LaserSight({ session }: { session: Session }) {
+  const line = useRef<THREE.Mesh>(null);
+  const dot = useRef<THREE.Mesh>(null);
+  const mat = useMemo(() => new THREE.MeshBasicMaterial({ color: "#ffd166", transparent: true, opacity: 0.55, toneMapped: false, depthWrite: false }), []);
+  const dotMat = useMemo(() => new THREE.MeshBasicMaterial({ color: "#ffd166", transparent: true, opacity: 0.9, toneMapped: false }), []);
+  useFrame(() => {
+    const p = session.myPos();
+    const v = session.view;
+    const live = p && v?.me.alive && (session.room?.status === ST_LIVE || session.room?.status === ST_COUNTDOWN);
+    if (!line.current || !dot.current) return;
+    line.current.visible = dot.current.visible = !!live && controls.laser;
+    if (!live) {
+      controls.onTarget = false;
+      return;
+    }
+    const a = angleToRad(session.input.aim);
+    const dx = Math.cos(a);
+    const dz = Math.sin(a);
+    const x0 = p!.x / 256;
+    const z0 = p!.y / 256;
+    // march to the first wall (max 12 tiles)
+    let len = 12;
+    for (let t = 0.4; t < 12; t += 0.1) {
+      if (isWall(Math.floor(x0 + dx * t), Math.floor(z0 + dz * t))) {
+        len = t;
+        break;
+      }
+    }
+    // anyone visible on the line before the wall?
+    let target = false;
+    const now = performance.now();
+    for (const tr of session.tracks.values()) {
+      if (!tr.visible || tr.seat === session.mySeat) continue;
+      const sm = session.sampleTrack(tr, now);
+      if (!sm) continue;
+      const ex = sm.x / 256 - x0;
+      const ez = sm.y / 256 - z0;
+      const along = ex * dx + ez * dz;
+      if (along <= 0 || along > len) continue;
+      const perp = Math.abs(ex * dz - ez * dx);
+      if (perp < 0.42) target = true;
+    }
+    controls.onTarget = target;
+    const color = target ? "#ff2e4d" : "#ffd166";
+    mat.color.set(color);
+    dotMat.color.set(color);
+    mat.opacity = target ? 0.85 : 0.45;
+    const start = 0.55;
+    const L = Math.max(0.1, len - start);
+    line.current.position.set(x0 + dx * (start + L / 2), 0.68, z0 + dz * (start + L / 2));
+    line.current.rotation.set(0, -a, 0);
+    line.current.scale.set(L, 1, 1);
+    dot.current.position.set(x0 + dx * len, 0.68, z0 + dz * len);
+  });
+  return (
+    <>
+      <mesh ref={line} material={mat} visible={false}>
+        <boxGeometry args={[1, 0.018, 0.018]} />
+      </mesh>
+      <mesh ref={dot} material={dotMat} visible={false}>
+        <sphereGeometry args={[0.06, 12, 8]} />
+      </mesh>
+    </>
+  );
+}
+
+function FpsMeter() {
+  const acc = useRef({ n: 0, t: performance.now() });
+  useFrame(() => {
+    const a = acc.current;
+    a.n++;
+    const now = performance.now();
+    if (now - a.t > 1000) {
+      controls.fps = Math.round((a.n * 1000) / (now - a.t));
+      a.n = 0;
+      a.t = now;
+    }
+  });
+  return null;
+}
+
+function InputController({ session }: { session: Session }) {
+  const { camera, gl } = useThree();
+  const ray = useMemo(() => new THREE.Raycaster(), []);
+  const plane = useMemo(() => new THREE.Plane(new THREE.Vector3(0, 1, 0), -0.7), []);
+  const mouse = useRef(new THREE.Vector2(0, 0));
+  const hit = useMemo(() => new THREE.Vector3(), []);
+  useEffect(() => {
+    const el = gl.domElement;
+    let lockFailedAt = -1e9;
+    const move = (e: PointerEvent) => {
+      if (e.pointerType === "touch") return;
+      // a second mouse button pressed while one is held arrives as pointermove, not pointerdown
+      // (so "aim with RMB, then click to fire" needs this)
+      if (e.pointerType === "mouse" && (controls.view !== "chase" || document.pointerLockElement === el)) {
+        const left = (e.buttons & 1) !== 0;
+        if (left && !controls.fire) {
+          controls.fire = true;
+          controls.fireUntil = performance.now() + 160;
+        } else if (!left && controls.fire) controls.fire = false;
+        controls.ads = (e.buttons & 2) !== 0;
+      }
+
+      const r = el.getBoundingClientRect();
+      if (controls.view !== "chase") {
+        controls.cursorX = e.clientX;
+        controls.cursorY = e.clientY;
+      }
+      mouse.current.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+      controls.mouseActive = true;
+    };
+    const down = (e: PointerEvent) => {
+      audio.unlock();
+      if (e.pointerType === "touch") return;
+
+      // third person needs the mouse: the first click captures it (and doesn't shoot). If the
+      // browser refuses (just after Esc, or no pointer lock at all), the click shoots instead of
+      // being swallowed by capture attempts forever.
+      if (controls.view === "chase" && document.pointerLockElement !== el && performance.now() - lockFailedAt > 1500) {
+        const p = el.requestPointerLock?.() as unknown as Promise<void> | undefined;
+        p?.catch?.(() => (lockFailedAt = performance.now()));
+        return;
+      }
+      // aiming a throw: right-click puts it away instead of scoping
+      if (e.button === 2 && controls.gadgetHeld) {
+        gadgetCancel();
+        return;
+      }
+      if (e.button === 0) {
+        controls.fire = true;
+        controls.fireUntil = performance.now() + 160;
+      }
+      if (e.button === 2) controls.ads = true;
+    };
+    const up = (e: PointerEvent) => {
+      if (e.button === 0) controls.fire = false;
+      if (e.button === 2) controls.ads = false;
+    };
+    const noMenu = (e: Event) => e.preventDefault();
+    el.addEventListener("contextmenu", noMenu);
+    const lockChange = () => (controls.locked = document.pointerLockElement === el);
+    // shooter view: mouse X turns you. mousemove carries movementX in every browser, locked or not.
+    const look = (e: MouseEvent) => {
+      if (controls.view !== "chase") return;
+      if (document.pointerLockElement === el) {
+        // mouse X turns you, mouse Y tilts the view; aiming down sights slows it with the zoom
+        const k = controls.sens * 0.00009 * (1 - controls.adsK * (session.view?.me.weapon === 4 ? 0.6 : 0.3));
+        controls.camYaw += e.movementX * k;
+        controls.camPitch += e.movementY * k * (prefs.invertY ? -1 : 1);
+        controls.camPitch = Math.max(0.02, Math.min(1.15, controls.camPitch));
+      }
+      controls.mouseActive = true;
+    };
+    document.addEventListener("mousemove", look);
+
+    const wheel = (e: WheelEvent) => {
+      e.preventDefault();
+      wheelInput(e.deltaY, e);
+    };
+    el.addEventListener("wheel", wheel, { passive: false });
+    document.addEventListener("pointerlockchange", lockChange);
+    el.addEventListener("pointermove", move);
+    el.addEventListener("pointerdown", down);
+    window.addEventListener("pointerup", up);
+    return () => {
+      el.removeEventListener("pointermove", move);
+      el.removeEventListener("pointerdown", down);
+      window.removeEventListener("pointerup", up);
+      document.removeEventListener("pointerlockchange", lockChange);
+      document.removeEventListener("mousemove", look);
+
+      el.removeEventListener("wheel", wheel);
+      el.removeEventListener("contextmenu", noMenu);
+    };
+  }, [gl, session]);
+  useFrame(() => {
+    const p = session.myPos();
+    let aim = session.input.aim;
+    // Q/E swing the behind-view camera
+    const camArrows = prefs.arrows === "camera";
+    const turn =
+      (controls.keys.has("e") || (camArrows && controls.keys.has("arrowright")) ? 1 : 0) -
+      (controls.keys.has("q") || (camArrows && controls.keys.has("arrowleft")) ? 1 : 0);
+    if (turn) controls.camYaw += turn * 0.045 * prefs.turnSpeed;
+    if (camArrows) {
+      // up/down tilt the crosshair (aim further out or closer in)
+      const tilt = (controls.keys.has("arrowup") ? 1 : 0) - (controls.keys.has("arrowdown") ? 1 : 0);
+      if (tilt) controls.camPitch = Math.max(0.02, Math.min(1.15, controls.camPitch - tilt * 0.02 * prefs.turnSpeed));
+    }
+    if (controls.touchAim !== null) aim = controls.touchAim;
+    else if (controls.view === "chase" && p) {
+      // the crosshair is the centre of the screen
+      ray.setFromCamera(CENTER, camera);
+      if (ray.ray.intersectPlane(plane, hit) && hit.distanceTo(ray.ray.origin) < 60) {
+        const dx = hit.x - p.x / 256;
+        const dz = hit.z - p.y / 256;
+        controls.throwTiles = Math.hypot(dx, dz);
+        // a crosshair below/behind your body would aim backwards, turn you round and swing the
+        // camera to your face: only aim at points clearly in front, else use the view heading
+        const ahead = dx * Math.cos(controls.camYaw) + dz * Math.sin(controls.camYaw);
+        aim = ahead > 1.2 ? radToAngle(Math.atan2(dz, dx)) : radToAngle(Math.atan2(ray.ray.direction.z, ray.ray.direction.x));
+      } else aim = radToAngle(Math.atan2(ray.ray.direction.z, ray.ray.direction.x));
+      // never further than ~100° off the camera: the view can't flip to the front
+      {
+        let off = angleToRad(aim) - controls.camYaw;
+        off = Math.atan2(Math.sin(off), Math.cos(off));
+        if (Math.abs(off) > 1.75) aim = radToAngle(controls.camYaw + Math.sign(off) * 1.75);
+      }
+    }
+    else if (p && controls.mouseActive) {
+      ray.setFromCamera(mouse.current, camera);
+      if (ray.ray.intersectPlane(plane, hit) && hit.distanceTo(ray.ray.origin) < 60) {
+        aim = radToAngle(Math.atan2(hit.z - p.y / 256, hit.x - p.x / 256));
+        controls.throwTiles = Math.hypot(hit.x - p.x / 256, hit.z - p.y / 256);
+      } else aim = radToAngle(Math.atan2(ray.ray.direction.z, ray.ray.direction.x)); // pointing at the sky: aim that way
+    }
+    const k = controls.keys;
+    // aim-relative: W walks toward the mouse, S backs off, A/D strafe around it
+    const ar_ = !camArrows;
+    const fwd = (k.has("w") || (ar_ && k.has("arrowup")) ? 1 : 0) - (k.has("s") || (ar_ && k.has("arrowdown")) ? 1 : 0);
+    const side = (k.has("d") || (ar_ && k.has("arrowright")) ? 1 : 0) - (k.has("a") || (ar_ && k.has("arrowleft")) ? 1 : 0);
+    // third person: W is where the camera looks; top-down: W walks toward the cursor
+    const ar = controls.view === "chase" && controls.touchAim === null ? controls.camYaw : angleToRad(aim);
+    const fx = Math.cos(ar);
+    const fy = Math.sin(ar);
+    let dx = fx * fwd - fy * side;
+    let dy = fy * fwd + fx * side;
+    if (controls.touchMove) {
+      // the stick is camera-relative like WASD: up walks where you look
+      const [tx, ty] = controls.touchMove;
+      dx = fx * -ty - fy * tx;
+      dy = fy * -ty + fx * tx;
+    }
+    const m = Math.hypot(dx, dy);
+    if (m > 1) {
+      dx /= m;
+      dy /= m;
+    }
+    const now = performance.now();
+    // running stops by itself when you stop moving (or fire, or crouch)
+    if (controls.running && (m < 0.1 || controls.crouch || controls.fire)) controls.running = false;
+    const sprint = (prefs.sprintHold ? controls.keys.has("shift") : controls.running) || controls.touchSprint;
+    const buttons =
+      // F fires and Z aims down sights, for trackpads and keyboard-only play
+      (controls.fire || controls.touchFire || controls.keys.has("f") || now < controls.fireUntil ? 1 : 0) |
+      (controls.reload || now < controls.reloadUntil ? 2 : 0) |
+      (sprint ? 4 : 0) |
+      // gadgets throw on release (night vision just switches on)
+      (now < controls.gadgetUntil || (controls.gadgetHeld && session.view?.inv?.gadget === 6) ? 8 : 0) |
+      (controls.crouch || controls.touchCrouch ? 32 : 0) |
+      (controls.prone ? 128 : 0) |
+      (controls.keys.has(" ") || controls.touchJump ? 64 : 0) |
+      (controls.keys.has("x") || controls.keys.has("1") || controls.keys.has("2") || now < controls.swapUntil ? 16 : 0);
+    const throwing = controls.gadgetHeld || now < controls.gadgetUntil;
+    // your signature emote (B): shown to everyone who can see you, until you move or fire
+    if (controls.emoteAt && (m > 0.1 || (buttons & 1) !== 0 || now - controls.emoteAt > EMOTE_MS)) controls.emoteAt = 0;
+    const emoteByte = controls.emoteAt ? getLook().emote + 1 : 0;
+    session.setInput(dx * 127, dy * 127, aim, buttons | (throwing ? throwByte() << 8 : emoteByte << 8));
+    session.frame();
+  });
+  return null;
+}
+
+const EMOTE_MS = 4500;
+/** The throw byte for where the crosshair is on the ground (touch: a mid-range lob). */
+function throwByte() {
+  const tiles = controls.touchAim !== null ? 5 : Math.min(THROW_MAX_TILES, Math.max(1, controls.throwTiles || THROW_MAX_TILES));
+  return Math.round(tiles * THROW_PER_TILE);
+}
+/** blast / cloud radius per gadget, in tiles (mirrors the program's FRAG_R, SMOKE_R, FLASHBANG_R) */
+const GADGET_RADIUS = [0, 3, 2.5, 7, 1.2, 1.2, 0];
+const GADGET_TINT = ["#fff", "#ff6b4a", "#cfd6e4", "#fff3b0", "#7cc4ff", "#7cffb2", "#fff"];
+
+/** Holding G: the arc the throw will fly and where it lands, run on the program's own physics. */
+function ThrowPreview({ session }: { session: Session }) {
+  const line = useMemo(() => {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(64 * 3), 3));
+    return new THREE.Line(g, new THREE.LineDashedMaterial({ color: "#ffffff", dashSize: 0.18, gapSize: 0.12, transparent: true, opacity: 0.85, depthTest: false }));
+  }, []);
+  const ring = useRef<THREE.Mesh>(null);
+  const fill = useRef<THREE.Mesh>(null);
+  const dot = useRef<THREE.Mesh>(null);
+  useFrame(({ clock }) => {
+    const g = session.view?.inv?.gadget ?? 0;
+    const on = !!controls.gadgetHeld && g > 0 && g !== 6 && (session.view?.inv?.count ?? 0) > 0 && !!session.view?.me.alive;
+    line.visible = on;
+    if (ring.current) ring.current.visible = on;
+    if (fill.current) fill.current.visible = on;
+    if (dot.current) dot.current.visible = on;
+    const me = session.myPos();
+    if (!on || !me) return;
+    const path = predictThrow(me.x, me.y, session.input.aim, throwByte());
+    // draw a lob: the program's flat path, lifted into an arc that peaks a third of the way out
+    const pos = line.geometry.getAttribute("position") as THREE.BufferAttribute;
+    const N = 63;
+    for (let i = 0; i <= N; i++) {
+      const f = (i / N) * (path.length - 1);
+      const a = path[Math.floor(f)];
+      const b = path[Math.min(path.length - 1, Math.floor(f) + 1)];
+      const t = f - Math.floor(f);
+      const x = (a.x + (b.x - a.x) * t) / 256;
+      const z = (a.y + (b.y - a.y) * t) / 256;
+      const u = i / N;
+      const h = 1.0 + 1.6 * Math.sin(Math.min(1, u * 1.35) * Math.PI) * (1 - u * 0.25);
+      pos.setXYZ(i, x, u > 0.74 ? Math.max(0.05, h * (1 - (u - 0.74) / 0.26)) : h, z);
+    }
+    pos.needsUpdate = true;
+    line.geometry.computeBoundingSphere();
+    line.computeLineDistances();
+    const end = path[path.length - 1];
+    const r = GADGET_RADIUS[g] || 1;
+    const col = GADGET_TINT[g] || "#fff";
+    const pulse = 1 + Math.sin(clock.elapsedTime * 6) * 0.03;
+    for (const m of [ring.current, fill.current, dot.current]) {
+      if (!m) continue;
+      m.position.set(end.x / 256, 0.04, end.y / 256);
+      (m.material as THREE.MeshBasicMaterial).color.set(col);
+    }
+    ring.current!.scale.setScalar(r * pulse);
+    fill.current!.scale.setScalar(r);
+    (line.material as THREE.LineDashedMaterial).color.set(col);
+  });
+  return (
+    <>
+      <primitive object={line} renderOrder={20} />
+      <mesh ref={ring} rotation-x={-Math.PI / 2} renderOrder={21} visible={false}>
+        <ringGeometry args={[0.94, 1, 64]} />
+        <meshBasicMaterial transparent opacity={0.9} depthTest={false} toneMapped={false} />
+      </mesh>
+      <mesh ref={fill} rotation-x={-Math.PI / 2} renderOrder={19} visible={false}>
+        <circleGeometry args={[1, 48]} />
+        <meshBasicMaterial transparent opacity={0.12} depthTest={false} toneMapped={false} />
+      </mesh>
+      <mesh ref={dot} rotation-x={-Math.PI / 2} renderOrder={22} visible={false}>
+        <circleGeometry args={[0.12, 20]} />
+        <meshBasicMaterial transparent opacity={0.95} depthTest={false} toneMapped={false} />
+      </mesh>
+    </>
+  );
+}
+
+function Post({ session }: { session: Session }) {
+  const ca = useRef<any>(null);
+  const offset = useMemo(() => new THREE.Vector2(0, 0), []);
+  useFrame(() => {
+    const now = performance.now();
+    let hit: (typeof session.fx)[number] | undefined;
+    for (let i = session.fx.length - 1; i >= 0; i--) if (session.fx[i].kind === "hit") { hit = session.fx[i]; break; }
+    const k = hit && prefs.hitFlash ? Math.max(0, 1 - (now - hit.at) / 350) : 0;
+    offset.set(0.004 * k, 0.003 * k);
+  });
+  return (
+    <EffectComposer multisampling={0}>
+      <Bloom intensity={1.05} luminanceThreshold={0.22} luminanceSmoothing={0.2} mipmapBlur />
+      <ChromaticAberration ref={ca} offset={offset} blendFunction={BlendFunction.NORMAL} radialModulation={false} modulationOffset={0} />
+      <Noise opacity={0.06} premultiply blendFunction={BlendFunction.ADD} />
+      <Vignette eskil={false} offset={0.18} darkness={0.85} />
+    </EffectComposer>
+  );
+}
+
+function FlareLight({ session }: { session: Session }) {
+  const l = useRef<THREE.AmbientLight>(null);
+  useFrame(() => {
+    if (!l.current) return;
+    const f = session.view?.me.flare ?? 0;
+    l.current.intensity = f > 0 ? 0.35 + 0.2 * Math.sin(performance.now() / 60) : 0.025;
+  });
+  return <ambientLight ref={l} color="#ff9ed8" intensity={0.025} />;
+}
+
+/** Compile every shader before the fighting starts. Enemy soldiers, last-seen silhouettes, death
+ *  boxes, grenades, tracers and blood all start hidden, so without this the GPU compiles each one
+ *  the first time it appears: the big hitch when an opponent shows up and the shooting starts. */
+function Warmup() {
+  useGLTF(SOLDIER_URL); // waits (suspends) until the soldier model is here
+  const { gl, scene, camera } = useThree();
+  const done = useRef(0);
+  useFrame(() => {
+    // twice: once the soldiers have loaded, and again after the first second of the night
+    const t = performance.now();
+    if (done.current === 0) done.current = t;
+    if (done.current > 0 && t - done.current > 1200) {
+      done.current = -1;
+      const hidden: THREE.Object3D[] = [];
+      scene.traverse((o) => {
+        // lights stay as they are: compiling with extra lights on would build the wrong shaders
+        if (!o.visible && !(o as THREE.Light).isLight) {
+          hidden.push(o);
+          o.visible = true;
+        }
+      });
+      try {
+        gl.compile(scene, camera);
+      } catch {
+        /* only an optimisation */
+      }
+      hidden.forEach((o) => (o.visible = false));
+    }
+  });
+  return null;
+}
+
+/** Applies display settings that live on the renderer/camera. */
+function DisplayPrefs() {
+  const { gl, camera, scene } = useThree();
+  const p = usePrefs();
+  useEffect(() => {
+    // perf checks: always in dev; on a build only when this device opted in (localStorage bo-perf)
+    let perf = import.meta.env.DEV;
+    try {
+      perf ||= !!localStorage.getItem("bo-perf");
+    } catch {
+      /* ignore */
+    }
+    if (perf) Object.assign(window as any, { __gl: gl, __scene: scene });
+  }, [gl]);
+  useEffect(() => {
+    gl.toneMappingExposure = p.exposure;
+    const shadows = gfx(p) === "high";
+    if (gl.shadowMap.enabled !== shadows) {
+      gl.shadowMap.enabled = shadows;
+      scene.traverse((o: any) => {
+        if (o.material) (Array.isArray(o.material) ? o.material : [o.material]).forEach((m: any) => (m.needsUpdate = true));
+      });
+    }
+  }, [p.exposure, p.quality, p.autoTier]);
+  return null;
+}
+
+export const GameScene = memo(function GameScene({ session }: { session: Session }) {
+  const mapId = useMapStore((m) => m.id);
+  const p = usePrefs();
+  // On Low, computers render at 1x and drop to 80% if even that struggles (older MacBooks, Intel
+  // graphics). Phones start at 90% of screen pixels and climb to 115% when the frame rate has room (70% was
+  // the old start and looked soft on today's dense screens); they drop to 70% only if they struggle
+  const base = TOUCH ? 0.9 : 1;
+  const floor = TOUCH ? 0.7 : 0.8;
+  const top = TOUCH ? 1.15 : 1;
+  const [dpr, setDpr] = useState(base);
+  return (
+    <Canvas
+      // shadows only on High (the canvas re-applies this whenever it reconfigures, e.g. on a
+      // resolution change, so it has to match the tier or Low quietly pays for them again)
+      shadows={gfx(p) === "high" ? "percentage" : false}
+      dpr={!TOUCH && gfx(p) === "high" ? [1, 1.5] : dpr}
+      camera={{ fov: 46, position: [16, 30, 30], near: 0.1, far: TOUCH ? 40 : 120 }}
+      // phones: no MSAA (dense screens hide jaggies, and it's a big cost on mobile GPUs)
+      gl={{ antialias: !TOUCH, powerPreference: "high-performance" }}
+      onCreated={({ gl }) => {
+        gl.debug.checkShaderErrors = import.meta.env.DEV; // in production the check forces a synchronous compile (a hitch)
+        gl.toneMapping = THREE.ACESFilmicToneMapping;
+        gl.toneMappingExposure = 1.1;
+        gl.shadowMap.type = THREE.PCFShadowMap;
+      }}
+    >
+      <color attach="background" args={["#020203"]} />
+      <fog attach="fog" args={["#020203", TOUCH ? 14 : 18, TOUCH ? 34 : 46]} />
+      <hemisphereLight args={["#20305a", "#000000", 0.06]} />
+      <FlareLight session={session} />
+      {mapId === 1 ? <Meadow /> : <Arena />}
+      <MyPlayer session={session} />
+      <Others session={session} />
+      <Corpses session={session} />
+      <Effects session={session} />
+      <Details session={session} />
+      <LootCrates session={session} />
+      <Zone session={session} />
+      <Fx session={session} />
+      <CameraRig session={session} />
+      <InputController session={session} />
+      <ThrowPreview session={session} />
+      <FpsMeter />
+      <LaserSight session={session} />
+      <DisplayPrefs />
+      <Suspense fallback={null}>
+        <Warmup />
+      </Suspense>
+      {/* phones: if the frame rate sags, render at 75% resolution (and back up when it recovers) */}
+      {/* Auto graphics: watch the real frame rate. Struggling → Low (phones also drop to 75% pixels);
+          plenty of headroom → back to High (not on phones). What it settles on is remembered. */}
+      <PerformanceMonitor
+        flipflops={6}
+        onDecline={() => {
+          // first give up the expensive look (shadows, post, extra lights), then pixels
+          if (!TOUCH && prefs.quality === "auto" && prefs.autoTier !== "low") setPref("autoTier", "low");
+          else if (TOUCH || gfx() === "low") setDpr(floor);
+        }}
+        onIncline={() => {
+          if (dpr < base) setDpr(base);
+          else if (TOUCH && dpr < top) setDpr(top);
+          else if (!TOUCH && prefs.quality === "auto" && prefs.autoTier !== "high") setPref("autoTier", "high");
+        }}
+        onFallback={() => {
+          setDpr(floor);
+          if (prefs.quality === "auto") setPref("autoTier", "low");
+        }}
+      />
+      {gfx(p) === "high" && <Post session={session} />}
+    </Canvas>
+  );
+});
