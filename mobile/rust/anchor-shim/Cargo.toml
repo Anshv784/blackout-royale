@@ -1,0 +1,12 @@
+[package]
+name = "anchor-shim"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "anchor_lang"
+
+[dependencies]
+anchor-shim-macros = { path = "../anchor-shim-macros" }
+bytemuck = { version = "1.16", features = ["derive", "min_const_generics"] }
+bs58 = "0.5"

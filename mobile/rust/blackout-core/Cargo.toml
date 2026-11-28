@@ -1,0 +1,12 @@
+[package]
+name = "blackout-core"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+# devnet by default; the native app never builds the mainnet values unless asked to
+mainnet = []
+
+[dependencies]
+anchor-lang = { package = "anchor-shim", path = "../anchor-shim" }
+bytemuck = { version = "1.16", features = ["derive", "min_const_generics"] }
