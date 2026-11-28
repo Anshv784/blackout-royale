@@ -545,9 +545,9 @@ func _grass() -> void:
 	blade.surface_set_material(0, blades)
 	# the web's full (desktop) density, cut into 6x6-tile patches; only patches near the camera
 	# draw, so a phone pays for the grass it can see. LOW quality uses the web's phone density.
-	var low := Settings.quality == 0
-	var per := {".": 9, ",": 16, "S": 6, "L": 4, "l": 4} if low else {".": 34, ",": 60, "S": 22, "L": 14, "l": 14}
-	var reach := 22.0 if Settings.quality <= 1 else 34.0
+	# low = the web's phone density, medium = about half the desktop's, high = the desktop's
+	var per: Dictionary = [{".": 9, ",": 16, "S": 6, "L": 4, "l": 4}, {".": 16, ",": 28, "S": 10, "L": 7, "l": 7}, {".": 34, ",": 60, "S": 22, "L": 14, "l": 14}][clampi(Settings.quality, 0, 2)]
+	var reach: float = [16.0, 20.0, 34.0][clampi(Settings.quality, 0, 2)]
 	var spots := []
 	for y in range(1, 47):
 		for x in range(1, 47):

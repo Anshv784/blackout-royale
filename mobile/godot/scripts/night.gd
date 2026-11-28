@@ -53,6 +53,7 @@ var tracers: MultiMeshInstance3D
 var zone_ring: MeshInstance3D
 
 func _ready() -> void:
+	call_deferred("_touch_through", hud)
 	if "--shot" in OS.get_cmdline_user_args() or "--online-test" in OS.get_cmdline_user_args():
 		_shots()
 	if "--e2e" in OS.get_cmdline_user_args():
@@ -190,12 +191,16 @@ func _aim() -> int:
 
 func _read_input() -> void:
 	var stick: Vector2 = touch.stick
-	var kb := Vector2(Input.get_axis("ui_left", "ui_right"), Input.get_axis("ui_up", "ui_down"))
+	# phones: only the on-screen stick moves you (a phone can expose a virtual gamepad, e.g. a game
+	# mode, whose resting axes would otherwise walk you around on their own)
+	var mobile := OS.has_feature("mobile") or DisplayServer.is_touchscreen_available()
+	var kb := Vector2.ZERO if mobile else Vector2(Input.get_axis("ui_left", "ui_right"), Input.get_axis("ui_up", "ui_down"))
 	if Input.is_key_pressed(KEY_W): kb.y -= 1
 	if Input.is_key_pressed(KEY_S): kb.y += 1
 	if Input.is_key_pressed(KEY_A): kb.x -= 1
 	if Input.is_key_pressed(KEY_D): kb.x += 1
-	var s := stick if stick.length() > 0.05 else kb.limit_length(1.0)
+	if mobile: kb = Vector2.ZERO
+	var s := stick if stick.length() > 0.14 else kb.limit_length(1.0)
 	# camera-relative like the web: up on the stick walks where you look
 	var fx := cos(cam_yaw)
 	var fy := sin(cam_yaw)
@@ -240,6 +245,16 @@ func _unhandled_input(e: InputEvent) -> void:
 		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 	if e is InputEventKey and e.keycode == KEY_ESCAPE:
 		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+
+## the HUD is drawn above the touch controls: every HUD control except real buttons must let
+## touches fall through, or a panel over FIRE (or the minimap over SWAP) eats the tap
+func _touch_through(n: Node) -> void:
+	for c in n.get_children():
+		if c == touch:
+			continue
+		if c is Control and not (c is BaseButton):
+			(c as Control).mouse_filter = Control.MOUSE_FILTER_IGNORE
+		_touch_through(c)
 
 func look(rel: Vector2) -> void:
 	# steadier aim while scoped, like the web
@@ -310,6 +325,7 @@ func _process(_dt: float) -> void:
 		minimap = Control.new()
 		minimap.set_script(load("res://scripts/minimap.gd"))
 		hud.add_child(minimap)
+		_touch_through(hud)
 	minimap.show_view(cur, yard.map_id, cam_yaw)
 
 func _draw_others(t: float) -> void:
