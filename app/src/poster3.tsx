@@ -1,4 +1,4 @@
-// Dev-only poster (not committed): the last one standing in the light, a finished quest (3 gold
+// Dev-only poster (not committed): the last one standing in the light, a crowned winner (3 gold
 // stars, one per win) above him, points raining down. No text.
 import { createRoot } from "react-dom/client";
 import { Suspense, useEffect, useMemo, useRef } from "react";
@@ -115,7 +115,7 @@ function starShape(r1: number, r2: number) {
   return s;
 }
 
-/** the finished quest: three gold stars in an arc over his head, the middle one biggest */
+/** the winner's crown: three gold stars in an arc over his head, the middle one biggest */
 function Stars() {
   const geo = useMemo(() => new THREE.ExtrudeGeometry(starShape(0.22, 0.095), { depth: 0.06, bevelEnabled: true, bevelSize: 0.02, bevelThickness: 0.02, bevelSegments: 3 }), []);
   const g = useRef<THREE.Group>(null);
