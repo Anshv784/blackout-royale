@@ -31,6 +31,26 @@ Up to 8 players drop into a dark map for five minutes. Every position, bullet an
 
 ---
 
+## For judges: try it in 60 seconds
+
+| | |
+|---|---|
+| 🎮 **Play in the browser** | **[blackout-royale.vercel.app](https://blackout-royale.vercel.app)**: press **PLAY NOW**, no wallet needed. Bots fill the empty seats. |
+| 📱 **Play on Android (Seeker)** | **[Download the APK](https://github.com/Anshv784/blackout-royale/releases/latest)**: native app, same rooms as the web. |
+| 🔒 **See the privacy for yourself** | On the site, open **How it works → Try to cheat**: the TEE serves the public Room but **refuses** the sealed World and other players' Views. |
+| 📄 **Read the docs** | [Overview](docs/pdf/1-overview.pdf) · [Architecture](docs/pdf/3-architecture.pdf) · [Code Map](docs/pdf/2-code-map.pdf) (every integration point, with real code and line numbers) |
+| ⛓️ **Check the chain** | Program [`Bnubudx8…CLYNt`](https://explorer.solana.com/address/Bnubudx8dh5skgYdmQSpWnnAap1vLiNeuydxJCTCLYNt?cluster=devnet) on Solana devnet |
+
+### Tracks and where to look
+
+| Track | What BLACKOUT does | Where to see it |
+|---|---|---|
+| **Best App Overall on Solana** | A real-time (20 ticks/s) battle royale with real hidden information, running entirely on-chain, with no game server. Staked tables pay the winner through a Magic Action. | [Architecture](docs/pdf/3-architecture.pdf) · [`programs/blackout`](programs/blackout/src) |
+| **Best Seeker Mobile App** | A native Android app (Godot + Rust), not a web wrapper. It signs staked-table tickets with **Mobile Wallet Adapter** (Seed Vault, Phantom, Solflare), and moves are gasless. | [`mobile/`](mobile/) · [MWA plugin](mobile/android-plugin/plugin/src/main/java/xyz/blackoutroyale/wallet/BlackoutWallet.kt) · [APK](https://github.com/Anshv784/blackout-royale/releases/latest) |
+| **Best Solana app built with ElevenLabs** | Every voice: an 18-line narrated story and a 15-line in-game announcer in one narrator voice, on web and Android. | [`announcer.ts`](app/src/game/announcer.ts) · [voice lines](app/public/voice/) · [section below](#voice-by-elevenlabs) |
+
+---
+
 ## The idea
 
 On-chain games usually have one big problem: everything on chain is public. In a shooter, that means anyone can read every player's position straight from an RPC node. Fog of war doesn't exist.
@@ -163,6 +183,7 @@ docs/                  documentation
 | [Development](docs/development.md) | Running locally, tests, project scripts |
 | [Deploying](docs/deploy.md) | Building, deploying the program, creating rooms |
 | [Addresses](docs/addresses.md) | Every devnet account |
+| [PDFs](docs/pdf/) | Overview, Architecture and Code Map as printable documents |
 
 ## Tests
 
