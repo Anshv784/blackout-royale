@@ -192,9 +192,29 @@ fn tick_ix(room: u64) -> Ix {
 impl NetCore {
     fn input_thread(shared: Arc<Shared>) -> Sender<Ix> {
         let (tx, rx) = channel::<Ix>();
+        // Only the newest input matters (each one carries the whole stick + buttons state and a
+        // higher seq). Sending them one by one, each waiting for its HTTP round trip, let a queue
+        // build up on phones: moves arrived seconds late and kept playing after you let go. So:
+        // drop everything but the latest, and keep up to 3 sends in flight (the program ignores
+        // an older seq that lands after a newer one).
+        let inflight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         std::thread::spawn(move || {
-            while let Ok(i) = rx.recv() {
-                let _ = shared.send_er(&[i], false);
+            while let Ok(mut i) = rx.recv() {
+                while let Ok(n) = rx.try_recv() {
+                    i = n;
+                }
+                while inflight.load(Ordering::SeqCst) >= 3 {
+                    std::thread::sleep(Duration::from_millis(4));
+                    while let Ok(n) = rx.try_recv() {
+                        i = n;
+                    }
+                }
+                inflight.fetch_add(1, Ordering::SeqCst);
+                let (sh, fl) = (shared.clone(), inflight.clone());
+                std::thread::spawn(move || {
+                    let _ = sh.send_er(&[i], false);
+                    fl.fetch_sub(1, Ordering::SeqCst);
+                });
             }
         });
         tx

@@ -1313,41 +1313,39 @@ func _g_menu() -> void:
 		var target: String = it[2]
 		var b := Button.new()
 		b.focus_mode = Control.FOCUS_NONE
-		b.custom_minimum_size = Vector2(286, 70)
+		b.custom_minimum_size = Vector2(286, 58)
 		b.clip_contents = true
 		var nb := StyleBoxFlat.new()
-		nb.bg_color = Color(0.03, 0.035, 0.055, 1)
-		nb.skew = Vector2(0.12, 0)
+		nb.bg_color = Color(0.035, 0.04, 0.06, 0.92)
+		nb.border_width_left = 1
+		nb.border_width_top = 1
+		nb.border_width_right = 1
+		nb.border_width_bottom = 1
+		nb.border_color = Color(1, 1, 1, 0.08)
+		nb.set_corner_radius_all(10)
 		var pb := nb.duplicate()
 		pb.border_width_left = 4
 		pb.border_color = UI.GOLD
 		for k in ["normal", "hover", "focus"]:
 			b.add_theme_stylebox_override(k, nb)
 		b.add_theme_stylebox_override("pressed", pb)
-		var pic := TextureRect.new()
-		pic.texture = load(it[1])
-		pic.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
-		pic.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
-		pic.set_anchors_preset(Control.PRESET_FULL_RECT)
-		pic.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		pic.modulate = Color(0.85, 0.85, 0.9)
-		b.add_child(pic)
-		# darken toward the label side only
-		var g := Gradient.new()
-		g.colors = PackedColorArray([Color(0.01, 0.012, 0.02, 0.92), Color(0.01, 0.012, 0.02, 0.0)])
-		g.offsets = PackedFloat32Array([0.0, 0.75])
-		var gt := GradientTexture2D.new()
-		gt.gradient = g
-		gt.fill_to = Vector2(1, 0)
-		var shade := TextureRect.new()
-		shade.texture = gt
-		shade.stretch_mode = TextureRect.STRETCH_SCALE
-		shade.set_anchors_preset(Control.PRESET_FULL_RECT)
-		shade.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		b.add_child(shade)
-		var l := UI.label(it[0], 21, UI.FG, UI.display)
+		# a clean row like the web's menu: number, bold word, arrow (no photo behind the text)
+		var num := UI.label("%02d" % (i + 1), 13, UI.GOLD, UI.mono)
+		num.set_anchors_preset(Control.PRESET_FULL_RECT)
+		num.offset_left = 22
+		num.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		num.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		b.add_child(num)
+		var arrow := UI.label("›", 26, Color(1, 1, 1, 0.45), UI.display)
+		arrow.set_anchors_preset(Control.PRESET_FULL_RECT)
+		arrow.offset_right = -20
+		arrow.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+		arrow.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		arrow.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		b.add_child(arrow)
+		var l := UI.label(it[0], 20, UI.FG, UI.display)
 		l.set_anchors_preset(Control.PRESET_FULL_RECT)
-		l.offset_left = 22
+		l.offset_left = 58
 		l.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 		l.add_theme_color_override("font_shadow_color", Color(0, 0, 0, 0.9))
 		l.add_theme_constant_override("shadow_offset_y", 2)

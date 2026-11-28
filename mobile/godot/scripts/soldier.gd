@@ -130,6 +130,13 @@ static func fit_part(g: Node3D, w: int) -> Transform3D:
 	return t
 
 var gun_root: Node3D       # the gun, placed in this node's space every frame
+var muzzle_local := Vector3.ZERO
+
+## where a shot leaves the gun, in world space
+func muzzle_point() -> Vector3:
+	if gun_root and gun_root.is_inside_tree():
+		return gun_root.global_transform * muzzle_local
+	return global_position + Vector3(0, 1.3, 0)
 var body_k := 1.0          # this operator's size against TITAN's (hips height), guns follow it
 
 func part_k() -> float:
@@ -155,6 +162,9 @@ func set_gun(w: int) -> void:
 	gun_root = Node3D.new()
 	gun_root.add_child(g)
 	add_child(gun_root)
+	# the barrel's tip, in gun_root space (the gun points down +x): where shots flash
+	var bb := _bounds(g, Transform3D.IDENTITY)
+	muzzle_local = Vector3(bb.end.x, bb.position.y + bb.size.y * 0.62, bb.position.z + bb.size.z * 0.5)
 	gun_root.visible = gun_slot.visible
 	if finish > 0 or skins[w % 8] > 0:
 		Look.apply_gun(g, fit, finish, skins[w % 8], glow)

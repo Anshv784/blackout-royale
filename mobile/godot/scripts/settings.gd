@@ -53,7 +53,7 @@ func reset_layout() -> void:
 
 ## render scale for 3D by quality (the HUD stays sharp)
 func render_scale() -> float:
-	return [0.55, 0.7, 0.9][clampi(quality, 0, 2)]
+	return [0.6, 0.8, 0.95][clampi(quality, 0, 2)]
 
 func reset_all() -> void:
 	sens = 36.0

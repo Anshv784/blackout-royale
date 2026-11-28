@@ -108,9 +108,19 @@ func _ready() -> void:
 	Sfx.ambience(true)
 	# graphics quality (Settings): render scale everywhere; shadows and glow only on HIGH on phones
 	get_viewport().scaling_3d_scale = Settings.render_scale()
+	var env: Environment = $WorldEnvironment.environment
 	if OS.has_feature("mobile") and Settings.quality < 2:
 		$Me/Flashlight.shadow_enabled = false
-		$WorldEnvironment.environment.glow_enabled = false
+	# the web's look: bloom on lamps, flashes and the torch, and a little contrast and colour
+	# (only LOW skips the bloom; without it the night looks flat and grey on phones)
+	env.glow_enabled = Settings.quality >= 1 or not OS.has_feature("mobile")
+	env.glow_intensity = 0.9
+	env.glow_bloom = 0.08
+	env.glow_hdr_threshold = 0.9
+	env.adjustment_enabled = true
+	env.adjustment_contrast = 1.12
+	env.adjustment_saturation = 1.22
+	env.adjustment_brightness = 1.06
 	if Settings.show_fps:
 		fps_l = UI.label("", 11, Color("#4dff9a"), UI.mono)
 		fps_l.position = Vector2(14, 120)
@@ -371,27 +381,82 @@ func _draw_bullets() -> void:
 		n += 1
 	mm.visible_instance_count = n
 
+## loot: a gun floats and turns over a glowing ring; everything else is a colour-coded crate
+const LOOT_GUN := {3: "smg", 4: "shotgun", 6: "rifle", 7: "sniper", 15: "sniper", 16: "lmg", 17: "crossbow"}
+const LOOT_TINT := {1: Color("#ff5d73"), 2: Color("#7fb2ff"), 5: Color("#ff9a3d"), 8: Color("#ffd166"), 18: Color("#7ac36a")}
+var loot_ring_mat: StandardMaterial3D
+func _loot_node(kind: int) -> Node3D:
+	var root := Node3D.new()
+	var tint: Color = LOOT_TINT.get(kind, Color("#c77dff")) # gadgets: violet
+	if loot_ring_mat == null:
+		loot_ring_mat = StandardMaterial3D.new()
+		loot_ring_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		loot_ring_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		loot_ring_mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	var ring := MeshInstance3D.new()
+	var rm := TorusMesh.new()
+	rm.inner_radius = 0.3
+	rm.outer_radius = 0.36
+	ring.mesh = rm
+	var rmat: StandardMaterial3D = loot_ring_mat.duplicate()
+	rmat.albedo_color = Color(tint if not LOOT_GUN.has(kind) else Color("#ffd166"), 0.7)
+	ring.material_override = rmat
+	ring.position.y = 0.03
+	root.add_child(ring)
+	if LOOT_GUN.has(kind):
+		var g: Node3D = load("res://assets/models/guns/%s.glb" % LOOT_GUN[kind]).instantiate()
+		var holder := Node3D.new()
+		holder.name = "Spin"
+		holder.add_child(g)
+		var bb: AABB = Soldier._bounds(g, Transform3D.IDENTITY)
+		var k := 0.62 / maxf(0.01, bb.size[bb.get_longest_axis_index()])
+		g.scale = Vector3.ONE * k
+		g.position = -bb.get_center() * k
+		holder.position.y = 0.45
+		root.add_child(holder)
+	else:
+		var box := MeshInstance3D.new()
+		var m := BoxMesh.new()
+		m.size = Vector3(0.46, 0.32, 0.32)
+		box.mesh = m
+		var mat := StandardMaterial3D.new()
+		mat.albedo_color = Color("#2d3326")
+		mat.roughness = 0.6
+		box.material_override = mat
+		box.position.y = 0.16
+		root.add_child(box)
+		var band := MeshInstance3D.new()
+		var bm := BoxMesh.new()
+		bm.size = Vector3(0.48, 0.07, 0.34)
+		band.mesh = bm
+		var bmat := StandardMaterial3D.new()
+		bmat.albedo_color = tint
+		bmat.emission_enabled = true
+		bmat.emission = tint
+		bmat.emission_energy_multiplier = 1.6
+		band.material_override = bmat
+		band.position.y = 0.2
+		root.add_child(band)
+	return root
+
 func _draw_loot() -> void:
 	var seen := {}
+	var spin := Time.get_ticks_msec() / 1000.0
 	for l in cur["loot"]:
 		var id: int = l["id"]
 		seen[id] = true
 		if not loot_nodes.has(id):
-			var box := MeshInstance3D.new()
-			var m := BoxMesh.new()
-			m.size = Vector3(0.5, 0.35, 0.35)
-			box.mesh = m
-			var mat := StandardMaterial3D.new()
-			mat.albedo_color = Color("#3d4630")
-			mat.emission_enabled = true
-			mat.emission = Color("#ffd166")
-			mat.emission_energy_multiplier = 0.25
-			box.material_override = mat
-			add_child(box)
-			loot_nodes[id] = box
+			var n := _loot_node(int(l.get("kind", 0)))
+			add_child(n)
+			loot_nodes[id] = n
 		var p: Vector2 = l["pos"]
-		loot_nodes[id].position = Vector3(p.x, 0.18, p.y)
-		loot_nodes[id].visible = true
+		var node: Node3D = loot_nodes[id]
+		node.position = Vector3(p.x, 0.0, p.y)
+		node.visible = true
+		var sp := node.get_node_or_null("Spin")
+		if sp:
+			sp.rotation.y = spin * 1.6 + id
+			sp.position.y = 0.45 + sin(spin * 2.4 + id) * 0.05
 	for id in loot_nodes:
 		if not seen.has(id):
 			loot_nodes[id].visible = false
@@ -610,19 +675,56 @@ func _events() -> void:
 	if heard_pings.size() > 200:
 		heard_pings.clear()
 
-## a muzzle flash: a short burst of light at the gun
+## a muzzle flash at the barrel's tip: a bright billboard you can see, and a short burst of light
+var flash_mat: StandardMaterial3D
+func _find_soldier(n: Node) -> Node:
+	if n.has_method("muzzle_point"):
+		return n
+	for c in n.get_children():
+		var f := _find_soldier(c)
+		if f: return f
+	return null
+
 func _flash(who: Node3D, k: float) -> void:
-	var l: OmniLight3D = who.get_node_or_null("Muzzle")
-	if l == null:
-		l = OmniLight3D.new()
-		l.name = "Muzzle"
-		l.light_color = Color("#ffd27a")
-		l.omni_range = 5.0
-		l.position = Vector3(0.25, 1.35, -0.8)
-		who.add_child(l)
+	var sol := _find_soldier(who)
+	var at: Vector3 = sol.muzzle_point() if sol else who.global_position + Vector3(0, 1.3, 0)
+	if flash_mat == null:
+		flash_mat = StandardMaterial3D.new()
+		flash_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		flash_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		flash_mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+		flash_mat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
+		flash_mat.albedo_color = Color(1.0, 0.82, 0.45, 1.0)
+		var g := GradientTexture2D.new()
+		g.fill = GradientTexture2D.FILL_RADIAL
+		g.fill_from = Vector2(0.5, 0.5)
+		g.fill_to = Vector2(0.5, 0.0)
+		var gr := Gradient.new()
+		gr.set_color(0, Color(1, 1, 0.9, 1))
+		gr.set_color(1, Color(1, 0.6, 0.15, 0))
+		g.gradient = gr
+		flash_mat.albedo_texture = g
+	var q := MeshInstance3D.new()
+	var m := QuadMesh.new()
+	m.size = Vector2(0.42, 0.42) * k
+	q.mesh = m
+	q.material_override = flash_mat
+	q.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(q)
+	q.global_position = at
+	q.rotation.z = randf() * TAU
+	var l := OmniLight3D.new()
+	l.light_color = Color("#ffd27a")
+	l.omni_range = 5.0
 	l.light_energy = 6.0 * k
-	var t := l.create_tween()
+	add_child(l)
+	l.global_position = at
+	var t := create_tween().set_parallel(true)
 	t.tween_property(l, "light_energy", 0.0, 0.08)
+	t.tween_property(q, "scale", Vector3.ONE * 0.2, 0.07)
+	t.chain().tween_callback(func():
+		q.queue_free()
+		l.queue_free())
 
 ## performance log (logcat on Android): frame rate and frame time every 3 s
 var perf_t := 0.0
