@@ -585,3 +585,394 @@ function Lobby({ session, room }: { session: Session; room: Room }) {
                 }}
               >
                 KICK
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {kicked && (
+        <div className="room-closed">
+          <div className="room-closed-card">
+            <div className="vc-kicker">REMOVED</div>
+            <h2>The host removed you from this room.</h2>
+            <p>You can create your own room from the gate. You'll be the host there.</p>
+            <button className="btn primary huge" onClick={() => go("/")}>
+              BACK TO THE GATE
+            </button>
+          </div>
+        </div>
+      )}
+      {friendsLocked && !kicked && (
+        <div className="room-closed">
+          <div className="room-closed-card">
+            <div className="vc-kicker">🔒 FRIENDS ONLY · {(Number(room.stake) / 1e9).toFixed(2)} SOL TABLE</div>
+            {tableTaken ? (
+              <>
+                <h2>This table is in a friends game</h2>
+                <p>Ask your friend for the 6-character code.</p>
+                <input
+                  className="code-input"
+                  autoFocus
+                  placeholder="ABC-123"
+                  maxLength={7}
+                  value={fTyped}
+                  onChange={(e) => {
+                    const v = e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, "");
+                    setFTyped(v);
+                    setFErr("");
+                    if (v.replace("-", "").length === 6) tryFriendCode(v);
+                  }}
+                />
+                {fErr && <div className="wgate-err">{fErr}</div>}
+              </>
+            ) : (
+              <>
+                <h2>Start a friends game here</h2>
+                <p>You get a private code. Only friends with your code can sit at this table.</p>
+                <button className="btn primary huge" onClick={startFriends}>
+                  GET A CODE
+                </button>
+              </>
+            )}
+            <div className="row center">
+              <button className="btn" onClick={() => go("/")}>
+                BACK
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {locked && !kicked && !closed && (
+        <div className="room-closed">
+          <div className="room-closed-card">
+            <div className="vc-kicker">🔒 PRIVATE ROOM</div>
+            <h2>{room.names[effectiveHost] || "Someone"}'s room needs a code</h2>
+            <p>Ask the host for the 6-character room code.{urlCode ? " The code in your link has changed." : ""}</p>
+            <input
+              className="code-input"
+              autoFocus
+              placeholder="ABC-123"
+              maxLength={7}
+              value={typed}
+              onChange={(e) => setTyped(e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, ""))}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && textToCode(typed) === room.privateCode) take();
+              }}
+            />
+            {typed.replace("-", "").length === 6 && textToCode(typed) !== room.privateCode && <div className="wgate-err">That code doesn't open this room.</div>}
+            <div className="row center">
+              <button className="btn" onClick={() => go("/")}>
+                BACK
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {closed && (
+        <div className="room-closed">
+          <div className="room-closed-card">
+            <div className="vc-kicker">ROOM CLOSED</div>
+            <h2>{mySeat !== null ? "The host left the Yard." : "This room has no host."}</h2>
+            <p>A night can only start with its host in the room. Create your own room from the gate — you'll be the host.</p>
+            <button className="btn primary huge" onClick={doExit}>
+              BACK TO THE GATE
+            </button>
+          </div>
+        </div>
+      )}
+      <div className={`dock ${staked ? "staked" : ""}`}>
+        <div className="dock-cell invite">
+          <label className="dock-head">
+            <span>{staked ? "YOUR TABLE CODE" : isPrivate ? "ROOM CODE" : "INVITE"}</span>
+            <em>{staked ? "friends only" : isPrivate ? "only friends with this code can sit here" : "friends join from this link"}</em>
+          </label>
+          {staked && fcode && (
+            <div className="fc-box">
+              <b className="fc-code">{fCodeText}</b>
+              <div className="fc-actions">
+                <button
+                  className="btn small primary"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(fCodeText);
+                    toast(`Code ${fCodeText} copied`);
+                  }}
+                >
+                  COPY
+                </button>
+                <button className="btn small" onClick={copy}>
+                  {copied ? "COPIED" : "LINK"}
+                </button>
+                <a
+                  className="btn small x"
+                  target="_blank"
+                  rel="noreferrer"
+                  href={`https://x.com/intent/post?text=${encodeURIComponent(`Staked night in BLACKOUT, friends only. Code ${fCodeText} 🔦\n\n${shareLink}`)}`}
+                >
+                  POST
+                </a>
+              </div>
+            </div>
+          )}
+          {isPrivate && mySeat !== null && (
+            <div className="row code-row">
+              <b className="room-code">{codeText}</b>
+              <button
+                className="btn small"
+                onClick={() => {
+                  navigator.clipboard?.writeText(codeText);
+                  toast(`Code ${codeText} copied`);
+                }}
+              >
+                COPY CODE
+              </button>
+            </div>
+          )}
+          <div className="row" style={(isPrivate && mySeat === null) || staked ? { display: "none" } : undefined}>
+            <code>{shareLink.replace(/^https?:\/\//, "")}</code>
+            <button className="btn small" onClick={copy}>
+              {copied ? "COPIED" : "COPY"}
+            </button>
+            <a
+              className="btn small x"
+              target="_blank"
+              rel="noreferrer"
+              href={`https://x.com/intent/post?text=${encodeURIComponent(`Drop into BLACKOUT with me — a battle royale where nobody can see you, not even the chain. 🔦\n\n${shareLink}`)}`}
+            >
+              POST
+            </a>
+          </div>
+          <div className="dock-facts">
+            {staked ? (
+              <span>
+                <i>STAKE</i>
+                {(Number(room.stake) / 1e9).toFixed(2)} SOL
+              </span>
+            ) : (
+              <span>
+                <i>ROOM</i>
+                {room.roomId.toString()}
+              </span>
+            )}
+            <span>
+              <i>{staked ? "SEATS" : "TYPE"}</i>
+              {staked ? `${humans} / ${size}` : isPrivate ? "Private" : "Public"}
+            </span>
+            <span>
+              <i>MAP</i>
+              {staked ? "Drawn at start" : room.map === 1 ? "Meadow" : "Yard"}
+            </span>
+          </div>
+        </div>
+
+        <div className="dock-cell main">
+          <label className="dock-head">
+            <span>THE NIGHT</span>
+            <em>
+              {staked ? `${humans}/${size} staked · humans only` : `${humans}/${size} seated · ${room.map === 1 ? "Meadow" : "Yard"}`}
+            </em>
+          </label>
+          {mySeat === null ? (
+            <button className="btn primary huge" disabled={!!busy} onClick={() => take()}>
+              {busy === "join" ? (staked ? "BUYING TICKET…" : "SITTING DOWN…") : staked ? `STAKE ${(Number(room.stake) / 1e9).toFixed(2)} SOL & SIT` : "TAKE A SEAT"}
+            </button>
+          ) : staked && mySeat !== null ? (
+            <StakedCountdown room={room} />
+          ) : canStart ? (
+            <button className={`btn primary huge ${startAsk && Date.now() - startAsk.at < 15000 ? "asked" : ""}`} disabled={!!busy || (staked ? humans < 2 : size < 2)} onClick={() => {
+              fullscreenOnTouch();
+              run("start", () => session.startMatch(staked ? 0 : size));
+            }}>
+              {busy === "start" ? "WAKING THE WARDEN…" : staked && humans < 2 ? `WAITING FOR ${2 - humans} MORE STAKER` : "START THE NIGHT"}
+              {startAsk && Date.now() - startAsk.at < 15000 && <small>{startAsk.name} is ready to play</small>}
+            </button>
+          ) : (
+            <div className="waiting-card">
+              <span className="wc-pulse" />
+              <div>
+                <b>Waiting for {room.names[effectiveHost] || "the host"}</b>
+                <span>
+                  {humans} of {size} seats taken · empty ones get bots
+                </span>
+              </div>
+              {mySeat !== null && !staked && (
+                <button
+                  className="btn wc-ask"
+                  disabled={!!busy || Date.now() - askedAt < 15000}
+                  onClick={() =>
+                    run("ask", async () => {
+                      await session.askStart();
+                      setAskedAt(Date.now());
+                    })
+                  }
+                >
+                  {busy === "ask" ? "ASKING…" : Date.now() - askedAt < 15000 ? "ASKED ✓" : "ASK TO START"}
+                </button>
+              )}
+            </div>
+          )}
+          <div className="dock-seats">
+            {Array.from({ length: size }, (_, i) => {
+              const taken = room.players[i].toBase58() !== EMPTY;
+              return <i key={i} className={taken ? (i === mySeat ? "me" : "on") : ""} />;
+            })}
+            <span>
+              {staked
+                ? humans < 2
+                  ? `needs ${2 - humans} more staker${2 - humans === 1 ? "" : "s"} to start`
+                  : "starts 60 s after the last staker sits"
+                : size - humans > 0
+                  ? `${size - humans} ${size - humans === 1 ? "bot" : "bots"} fill the empty seats`
+                  : "every seat is taken"}
+            </span>
+          </div>
+          <LobbyClock room={room} />
+          {mySeat !== null && (
+            <a className="dock-leave" onClick={exit}>
+              {canStart ? "close room" : "exit room"}
+            </a>
+          )}
+        </div>
+
+        <div className="dock-cell bots">
+          {!staked ? (
+            <div className="night-set">
+              <label>
+                <span>NIGHT SETTINGS{canStart ? "" : <b className="ns-host"> HOST DECIDES</b>}</span>
+                <em className="ns-sum-inline">
+                  {humans}P + {Math.max(0, size - humans)} {size - humans === 1 ? "bot" : "bots"} · 5:00
+                </em>
+              </label>
+              {!canStart ? (
+                <div className="ns-chips">
+                  <span><i>SEATS</i>{size}</span>
+                  <span><i>BOTS</i>{BOT_LEVEL_NAME[room.botLevel] ?? "Medium"}</span>
+                  <span><i>MODE</i>{room.duos ? "Duos" : "Solo"}</span>
+                  <span><i>MAP</i>{room.map === 1 ? "Meadow" : "Yard"}</span>
+                </div>
+              ) : (
+              <div className="ns-grid">
+              <div className="ns-row">
+                <span>Seats</span>
+                <div className="ns-step">
+                  <button onClick={() => resize(size - 1)} disabled={!canStart || !!busy || size <= Math.max(2, humans)}>
+                    −
+                  </button>
+                  <b>{size}</b>
+                  <button onClick={() => resize(size + 1)} disabled={!canStart || !!busy || size >= 8}>
+                    +
+                  </button>
+                </div>
+              </div>
+              <div className="ns-row">
+                <span>Bots</span>
+                <div className="seg">
+                  {[1, 0, 2].map((lv) => (
+                    <button key={lv} className={room.botLevel === lv ? "on" : ""} disabled={!canStart || !!busy} onClick={() => room.botLevel !== lv && run("bots", () => session.setBots(lv))}>
+                      {BOT_LEVEL_NAME[lv]}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="ns-row">
+                <span>Mode</span>
+                <div className="seg">
+                  {[false, true].map((d) => (
+                    <button key={String(d)} className={room.duos === d ? "on" : ""} disabled={!canStart || !!busy} onClick={() => room.duos !== d && run("mode", () => session.setMode(d, room.map))}>
+                      {d ? "Duos" : "Solo"}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              </div>
+              )}
+            </div>
+          ) : (
+            <>
+              <label>THE POT · WINNER TAKES ALL</label>
+              <div className="pot-wrap">
+              <b className="pot">{(Number(room.pot) / 1e9).toFixed(3)} SOL</b>
+              <div className="pot-rows">
+                <span>
+                  <i>STAKERS</i>
+                  <b>
+                    {humans} × {(Number(room.stake) / 1e9).toFixed(2)} SOL
+                  </b>
+                </span>
+                <span>
+                  <i>WINNER GETS</i>
+                  <b className="gold">{(Number(room.pot > 0n ? room.pot : room.stake * 2n) / 1e9).toFixed(3)} SOL</b>
+                </span>
+              </div>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+      {wheel && mySeat !== null && (
+        <EmoteWheel
+          x={wheel.x}
+          y={wheel.y}
+          current={myLook.emote}
+          onClose={() => setWheel(null)}
+          onPick={(k) => {
+            setLook({ emote: k });
+            setLobbyEmote(performance.now());
+            // ...and for everyone else at the table (after the look itself has gone out)
+            window.setTimeout(() => session.lobbyEmote(), 50);
+            setWheel(null);
+          }}
+        />
+      )}
+      <div className="keys-hint">
+        {[
+          ["Mouse", "aim"],
+          ["WASD", "move"],
+          ["Shift", "run"],
+          ["Space", "jump"],
+          ["C", "sneak"],
+          ["Ctrl", "prone"],
+          ["B", "emote"],
+          ["RMB", "scope"],
+          ["G", "throw"],
+          ["Wheel", "swap"],
+          ["R", "reload"],
+          ["Tab", "map"],
+        ].map(([k, a]) => (
+          <span key={k}>
+            <kbd>{k}</kbd>
+            {a}
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** A staked table starts itself: full at once, otherwise a minute after the last staker sat down. */
+function StakedCountdown({ room }: { room: Room }) {
+  const [, tick] = useState(0);
+  useEffect(() => {
+    const t = window.setInterval(() => tick((n) => n + 1), 500);
+    return () => clearInterval(t);
+  }, []);
+  const seated = stakersSeated(room);
+  const at = stakedStartAt(room);
+  const left = at === null ? null : Math.max(0, Math.ceil(at - Date.now() / 1000));
+  return (
+    <div className="waiting-card staked-count">
+      <span className="wc-pulse" />
+      <div>
+        <b>
+          {at === null
+            ? `Waiting for ${2 - Math.min(seated, 1)} more staker${seated === 0 ? "s" : ""}`
+            : left === 0
+              ? "Starting the night…"
+              : `Starts in 0:${String(left).padStart(2, "0")}`}
+        </b>
+        <span>
+          {seated} of {room.maxPlayers} seats · {at === null ? "the night starts itself once two are in" : "a new staker adds time, never past 3 min · full table starts at once"}
+        </span>
+      </div>
+    </div>
+  );
+}
