@@ -1,0 +1,165 @@
+[gd_scene load_steps=7 format=3]
+
+[ext_resource type="Script" path="res://scripts/night.gd" id="1"]
+[ext_resource type="Script" path="res://scripts/yard.gd" id="2"]
+[ext_resource type="Script" path="res://scripts/hud.gd" id="3"]
+[ext_resource type="Script" path="res://scripts/touch.gd" id="4"]
+
+[sub_resource type="Environment" id="env"]
+background_mode = 1
+background_color = Color(0.008, 0.008, 0.012, 1)
+ambient_light_source = 2
+ambient_light_color = Color(0.125, 0.19, 0.35, 1)
+ambient_light_energy = 0.32
+tonemap_mode = 3
+fog_enabled = true
+fog_light_color = Color(0.008, 0.008, 0.012, 1)
+fog_density = 0.045
+glow_enabled = true
+glow_intensity = 0.9
+glow_bloom = 0.08
+glow_hdr_threshold = 0.9
+
+[sub_resource type="StyleBoxFlat" id="panel"]
+bg_color = Color(0.03, 0.035, 0.06, 0.92)
+corner_radius_top_left = 14
+corner_radius_top_right = 14
+corner_radius_bottom_right = 14
+corner_radius_bottom_left = 14
+content_margin_left = 28.0
+content_margin_top = 22.0
+content_margin_right = 28.0
+content_margin_bottom = 22.0
+
+[node name="Night" type="Node3D"]
+script = ExtResource("1")
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+environment = SubResource("env")
+
+[node name="Yard" type="Node3D" parent="."]
+script = ExtResource("2")
+
+[node name="Me" type="Node3D" parent="."]
+
+[node name="Flashlight" type="SpotLight3D" parent="Me"]
+transform = Transform3D(1, 0, 0, 0, 0.9848, 0.1736, 0, -0.1736, 0.9848, 0, 1.75, 0)
+light_color = Color(1, 0.945, 0.816, 1)
+light_energy = 13.0
+spot_range = 11.0
+spot_attenuation = 0.75
+spot_angle = 38.4
+spot_angle_attenuation = 0.6
+shadow_enabled = true
+
+[node name="Fill" type="OmniLight3D" parent="Me"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1.3, 0)
+light_color = Color(0.624, 0.706, 1, 1)
+light_energy = 0.6
+omni_range = 2.9
+omni_attenuation = 1.4
+
+[node name="Camera3D" type="Camera3D" parent="."]
+fov = 58.0
+far = 60.0
+
+[node name="Hud" type="Control" parent="."]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+mouse_filter = 2
+script = ExtResource("3")
+
+[node name="Top" type="HBoxContainer" parent="Hud"]
+offset_left = 18.0
+offset_top = 12.0
+offset_right = 400.0
+offset_bottom = 44.0
+theme_override_constants/separation = 18
+
+[node name="Alive" type="Label" parent="Hud/Top"]
+theme_override_font_sizes/font_size = 18
+
+[node name="Kills" type="Label" parent="Hud/Top"]
+theme_override_colors/font_color = Color(1, 0.82, 0.4, 1)
+theme_override_font_sizes/font_size = 18
+
+[node name="Clock" type="Label" parent="Hud"]
+anchors_preset = 5
+anchor_left = 0.5
+anchor_right = 0.5
+offset_left = -90.0
+offset_top = 10.0
+offset_right = 90.0
+offset_bottom = 40.0
+horizontal_alignment = 1
+theme_override_colors/font_color = Color(1, 0.82, 0.4, 1)
+theme_override_font_sizes/font_size = 22
+
+[node name="Feed" type="Label" parent="Hud"]
+anchors_preset = 1
+anchor_left = 1.0
+anchor_right = 1.0
+offset_left = -300.0
+offset_top = 180.0
+offset_right = -18.0
+offset_bottom = 250.0
+horizontal_alignment = 2
+theme_override_font_sizes/font_size = 12
+
+[node name="Bottom" type="VBoxContainer" parent="Hud"]
+anchors_preset = 7
+anchor_left = 0.5
+anchor_top = 1.0
+anchor_right = 0.5
+anchor_bottom = 1.0
+offset_left = -150.0
+offset_top = -58.0
+offset_right = 150.0
+offset_bottom = -10.0
+
+[node name="Ammo" type="Label" parent="Hud/Bottom"]
+horizontal_alignment = 1
+theme_override_font_sizes/font_size = 14
+
+[node name="Hp" type="ProgressBar" parent="Hud/Bottom"]
+custom_minimum_size = Vector2(300, 10)
+max_value = 100.0
+value = 100.0
+show_percentage = false
+
+[node name="Touch" type="Control" parent="Hud"]
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+script = ExtResource("4")
+
+[node name="Results" type="PanelContainer" parent="Hud"]
+visible = false
+anchors_preset = 8
+anchor_left = 0.5
+anchor_top = 0.5
+anchor_right = 0.5
+anchor_bottom = 0.5
+offset_left = -200.0
+offset_top = -150.0
+offset_right = 200.0
+offset_bottom = 150.0
+theme_override_styles/panel = SubResource("panel")
+
+[node name="V" type="VBoxContainer" parent="Hud/Results"]
+
+[node name="Text" type="Label" parent="Hud/Results/V"]
+theme_override_font_sizes/font_size = 16
+
+[node name="Again" type="Button" parent="Hud/Results/V"]
+text = "PLAY AGAIN"
+
+[node name="Home" type="Button" parent="Hud/Results/V"]
+text = "HOME"
+
+[connection signal="pressed" from="Hud/Results/V/Again" to="Hud" method="_on_again_pressed"]
+[connection signal="pressed" from="Hud/Results/V/Home" to="Hud" method="_on_home_pressed"]
+[connection signal="look_drag" from="Hud/Touch" to="." method="look"]
