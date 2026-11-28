@@ -1010,3 +1010,256 @@ export class Session {
     for (const seat of order.slice(0, 3)) {
       try {
         const ticket = r.stake > 0n ? ticketPda(this.roomId, r.matchNo + 1, client.publicKey) : undefined;
+        await client.sendEr([client.joinIx(this.roomId, seat, name, wallet, code, ticket)]);
+        await this.poll();
+        return;
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+    throw lastErr;
+  }
+
+  async leave() {
+    if (this.mySeat === null) return;
+    await client.sendEr([client.leaveIx(this.roomId, this.mySeat)]);
+    await this.poll();
+  }
+
+  async makeHost(seat: number) {
+    await client.sendEr([client.makeHostIx(this.roomId, seat)]);
+    await this.poll();
+  }
+
+  /** Host only. A private room gets a fresh code so the kicked player can't walk back in. */
+  async kick(seat: number, newCode = 0) {
+    await client.sendEr([client.kickIx(this.roomId, seat, newCode)]);
+    await this.poll();
+  }
+
+  /** Host: end the night now, wait for the lights to come on, then close the room for everyone. */
+  async endAndClose(onStep?: (s: string) => void) {
+    onStep?.("ending the night…");
+    await client.sendEr([client.endNowIx(this.roomId)]);
+    const seat = this.mySeat;
+    const t0 = performance.now();
+    while (performance.now() - t0 < 30000) {
+      await this.poll();
+      if (this.room?.status === ST_REVEALED) break;
+      if (this.room?.status === ST_ENDED) onStep?.("turning the lights on…");
+      await new Promise((r) => setTimeout(r, 700));
+    }
+    onStep?.("closing the room…");
+    if (seat !== null) await this.closeFromReveal(seat, true);
+  }
+
+  async setMode(duos: boolean, map = this.room?.map ?? 0) {
+    await client.sendEr([client.setModeIx(this.roomId, duos, map)]);
+    await this.poll();
+  }
+
+  async setBots(level: number) {
+    await client.sendEr([client.setBotsIx(this.roomId, level)]);
+    await this.poll();
+  }
+
+  async setSize(n: number) {
+    await client.sendEr([client.setSizeIx(this.roomId, n)]);
+    await this.poll();
+  }
+
+  private emoteSeq = 128 + Math.floor(Math.random() * 64);
+  /** Send your current look to the table (lobby or results only); `emote` 128-255 plays it in a lobby. */
+  syncLook(emote: number) {
+    const r = this.room;
+    if (this.mySeat === null || !r || (r.status !== ST_LOBBY && r.status !== ST_REVEALED)) return;
+    client.sendEr([client.setLookIx(this.roomId, lookBytes(getLook()), emote)], { confirm: false }).catch(() => {});
+  }
+  /** Play your emote for everyone in the lobby. */
+  lobbyEmote() {
+    this.emoteSeq = this.emoteSeq >= 255 ? 128 : this.emoteSeq + 1;
+    this.syncLook(this.emoteSeq);
+  }
+
+  /** ask the host to start (free rooms, not the host) */
+  async askStart() {
+    await client.sendEr([client.askStartIx(this.roomId)]);
+  }
+
+  async startMatch(fillTo: number) {
+    await client.sendEr([client.startIx(this.roomId, fillTo)]);
+    await this.poll();
+  }
+
+  /** From the verdict screen: put the room back in the lobby, then give up your seat.
+   *  For the host that closes the room for everyone. */
+  async closeFromReveal(seat: number, host: boolean) {
+    if (this.room?.status === ST_REVEALED) {
+      // a guest leaving doesn't end everyone else's replay: their seat just goes stale and is cleared at the next start
+      if (!host) return;
+      await client.sendEr(client.withBudget(client.resetIx(this.roomId))).catch(() => {});
+    }
+    useStore.getState().set({ reveal: null });
+    for (let i = 0; i < 4; i++) {
+      try {
+        await client.sendEr([client.leaveIx(this.roomId, seat)]);
+        return;
+      } catch {
+        await new Promise((r) => setTimeout(r, 900));
+      }
+    }
+  }
+
+  async reset() {
+    await client.sendEr(client.withBudget(client.resetIx(this.roomId)));
+    useStore.getState().set({ reveal: null });
+    this.revealLoaded = false;
+    await this.poll();
+  }
+
+  /** Where to draw another player now: interpolated ≈100 ms behind; if updates stall, carried on
+   *  along their last heading for a moment instead of freezing; and any correction that causes is
+   *  eased out over a few frames instead of popping. */
+  sampleTrack(tr: Track, now: number): Sample | null {
+    const raw = this.rawTrack(tr, now);
+    if (!raw) return null;
+    const sh = tr.shown;
+    if (sh && sh.at === now) return { ...raw, x: sh.x, y: sh.y };
+    if (!sh || now - sh.at > 400) {
+      tr.shown = { x: raw.x, y: raw.y, at: now, rx: raw.x, ry: raw.y, ox: 0, oy: 0 };
+      return raw;
+    }
+    const dt = Math.max(1, now - sh.at);
+    const jx = raw.x - sh.rx;
+    const jy = raw.y - sh.ry;
+    const jump = Math.hypot(jx, jy);
+    if (jump > 3 * UNIT) {
+      // a teleport (respawn, revive): go straight there
+      sh.ox = sh.oy = 0;
+    } else if (jump > 2.4 * dt + 24) {
+      // faster than anyone runs (sprint ≈ 1.7 units/ms): a correction, keep what's drawn and ease
+      sh.ox = sh.x - raw.x;
+      sh.oy = sh.y - raw.y;
+    }
+    const k = Math.exp(-dt / 90);
+    sh.ox *= k;
+    sh.oy *= k;
+    sh.rx = raw.x;
+    sh.ry = raw.y;
+    sh.x = raw.x + sh.ox;
+    sh.y = raw.y + sh.oy;
+    sh.at = now;
+    return { ...raw, x: sh.x, y: sh.y };
+  }
+
+  private rawTrack(tr: Track, now: number): Sample | null {
+    const s = tr.samples;
+    if (!s.length) return null;
+    const renderT = now - this.interpDelay;
+    if (s.length === 1 || renderT <= s[0].t) return s[0];
+    const last = s[s.length - 1];
+    if (renderT > last.t) {
+      // updates are late: keep them moving the way they were going, briefly (≤ 220 ms)
+      const prev = s[s.length - 2];
+      const span = last.t - prev.t;
+      if (span <= 0 || span > 400) return last;
+      const ahead = Math.min(220, renderT - last.t);
+      const k = ahead / span;
+      return { ...last, x: last.x + (last.x - prev.x) * k, y: last.y + (last.y - prev.y) * k };
+    }
+    for (let i = s.length - 1; i > 0; i--) {
+      const a = s[i - 1];
+      const b = s[i];
+      if (renderT >= a.t) {
+        const span = Math.max(1, b.t - a.t);
+        const k = Math.min(1, (renderT - a.t) / span);
+        let da = b.aim - a.aim;
+        if (da > 32768) da -= 65536;
+        if (da < -32768) da += 65536;
+        return { ...b, x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k, aim: (a.aim + da * k + 65536) % 65536 };
+      }
+    }
+    return s[s.length - 1];
+  }
+
+  myPos(): { x: number; y: number } | null {
+    const v = this.view;
+    if (!v) return null;
+    if (this.predValid && v.me.alive) {
+      const k = Math.min(1, this.predAcc / 50);
+      return { x: this.predPrev.x + (this.pred.x - this.predPrev.x) * k, y: this.predPrev.y + (this.pred.y - this.predPrev.y) * k };
+    }
+    return { x: v.me.x, y: v.me.y };
+  }
+}
+
+export const isEmptyKey = (k: PublicKey) => k.equals(PublicKey.default);
+
+/** Stakers seated at a table (paid seats; the program counts these, not who's still heart-beating). */
+export const stakersSeated = (r: Room) => r.players.filter((p, i) => r.isBot[i] === 0 && !p.equals(PublicKey.default)).length;
+
+/** Mirror of the program's `staked_start_ok`: the unix second a staked table may start (now, if
+ *  it's full), or null while fewer than two stakers are seated. In a staked lobby `startSlot`
+ *  holds that time. */
+export function stakedStartAt(r: Room): number | null {
+  const n = stakersSeated(r);
+  if (n < 2) return null;
+  if (n >= r.maxPlayers) return 0;
+  return r.startSlot > 0n ? Number(r.startSlot) : null;
+}
+
+/**
+ * An unused ticket this browser holds at `stake` that may move to another night: not spent, not
+ * already for `roomId`'s night `matchNo`, and its own night has settled without it or it expired.
+ * (Mirror of the program's `reuse_ticket` rule; the program has the final say.)
+ */
+export async function reusableTicket(stake: bigint, roomId: bigint, matchNo: number) {
+  const mine = await client.myTickets().catch(() => []);
+  const candidates = mine.filter((t) => !t.consumed && t.amount === stake && !(t.roomId === roomId && t.matchNo === matchNo));
+  if (!candidates.length) return null;
+  const paid = await client.paidMatches([...new Set(candidates.map((t) => t.roomId))]).catch(() => new Map<bigint, number>());
+  const now = Date.now() / 1000;
+  return candidates.find((t) => (paid.has(t.roomId) && t.matchNo <= paid.get(t.roomId)!) || now > t.expiresAt + 86_400 + 30) ?? null; // config.rs TICKET_RELEASE_GRACE_SECS
+}
+
+/**
+ * Close every spent ticket this browser's session key holds: each one's rent goes back to its own
+ * payout wallet. Stakes are never refunded (an unused ticket carries over to a later night), so
+ * only tickets a settled night used up are closed. Each close costs the session key one fee, so
+ * tickets are only looked up when this browser has bought some.
+ */
+let reclaiming = false;
+const TICKETS_FLAG = "bo-has-tickets";
+export async function reclaimTickets(skip?: PublicKey, force = false): Promise<number> {
+  let flagged = true;
+  try {
+    flagged = localStorage.getItem(TICKETS_FLAG) === "1";
+  } catch {
+    /* no storage: look anyway */
+  }
+  if (reclaiming || (!flagged && !force)) return 0;
+  reclaiming = true;
+  let closed = 0;
+  try {
+    const all = await client.myTickets().catch(() => null);
+    if (all && !all.length) {
+      try {
+        localStorage.removeItem(TICKETS_FLAG); // nothing left to collect
+      } catch {
+        /* ignore */
+      }
+    }
+    const tickets = (all ?? []).filter((t) => !(skip && t.pubkey.equals(skip)));
+    if (!tickets.length) return 0;
+    // only send what the program will accept (a failed transaction still costs its fee)
+    for (const t of tickets) {
+      if (!t.consumed) continue; // unused: it carries over to a later night, it's never refunded
+      const ok = await client.sendBase([client.closeTicketIx(t.roomId, t.pubkey, t.payout)]).then(() => true).catch(() => false);
+      if (ok) closed++;
+    }
+  } finally {
+    reclaiming = false;
+  }
+  return closed;
+}
+export { ST_LOBBY, ST_STARTING, ST_COUNTDOWN, ST_LIVE, ST_ENDED, ST_REVEALED };
